@@ -111,6 +111,9 @@ pub async fn prepare(
     log: &LogBuffer,
     verify: bool,
 ) -> Result<Prepared> {
+    // Each run gets its own natives folder so a second copy of the instance can start while the
+    // first one still has its DLLs loaded.
+    let run_tag = format!("{}-{}", account.name, chrono::Utc::now().timestamp_millis());
     progress.stage("Resolving version");
     let version = resolve_version(inst, verify).await?;
     let jar_id = version.jar.clone().unwrap_or_else(|| version.id.clone());
@@ -227,7 +230,8 @@ pub async fn prepare(
     std::fs::create_dir_all(&game_dir)?;
     let game_assets = legacy_assets(&index, &asset_ref.id, &game_dir)?;
 
-    let natives_dir = inst.natives_dir();
+    let natives_dir = inst.natives_dir().join(util::sanitize_name(&run_tag));
+    clean_old_natives(&inst.natives_dir());
     extract_natives(&natives, &natives_dir)?;
 
     let log_config = log_arg.and_then(|(arg, path)| {
@@ -415,6 +419,16 @@ fn legacy_assets(index: &AssetIndex, id: &str, game_dir: &Path) -> Result<PathBu
         std::fs::copy(objects.join(obj.rel_path()), &dest)?;
     }
     Ok(target)
+}
+
+/// Removes natives folders of earlier runs. Folders still in use by a running game fail to
+/// delete on Windows and are simply left for next time.
+fn clean_old_natives(root: &Path) {
+    if let Ok(rd) = std::fs::read_dir(root) {
+        for e in rd.flatten() {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 fn extract_natives(natives: &[(PathBuf, Vec<String>)], dir: &Path) -> Result<()> {

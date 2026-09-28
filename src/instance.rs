@@ -39,8 +39,6 @@ pub struct InstanceConfig {
     /// Built-in icon key, or `file:<name>` for a PNG in the icons folder.
     pub icon: String,
     pub group: Option<String>,
-    pub last_played: Option<i64>,
-    pub play_time_secs: u64,
 }
 
 impl Default for InstanceConfig {
@@ -58,8 +56,6 @@ impl Default for InstanceConfig {
             join_server: String::new(),
             icon: "grass".into(),
             group: None,
-            last_played: None,
-            play_time_secs: 0,
         }
     }
 }
@@ -84,8 +80,10 @@ impl Instance {
     pub fn natives_dir(&self) -> PathBuf {
         self.dir().join("natives")
     }
-    pub fn launch_log(&self) -> PathBuf {
-        self.dir().join("launcher.log")
+    /// Output of the last launch with this account. One file per account so parallel runs don't clash.
+    pub fn launch_log(&self, account: &str) -> PathBuf {
+        self.dir()
+            .join(format!("launcher-{}.log", util::sanitize_name(account)))
     }
     fn config_path(&self) -> PathBuf {
         self.dir().join("instance.json")
@@ -107,12 +105,7 @@ impl Instance {
                 Some(Instance { id, cfg })
             })
             .collect();
-        list.sort_by(|a, b| {
-            b.cfg
-                .last_played
-                .cmp(&a.cfg.last_played)
-                .then_with(|| a.cfg.name.to_lowercase().cmp(&b.cfg.name.to_lowercase()))
-        });
+        list.sort_by_key(|i| i.cfg.name.to_lowercase());
         list
     }
 
@@ -143,8 +136,6 @@ impl Instance {
     pub fn duplicate(&self) -> Result<Instance> {
         let mut cfg = self.cfg.clone();
         cfg.name = format!("{} (copy)", cfg.name);
-        cfg.play_time_secs = 0;
-        cfg.last_played = None;
         let copy = Instance {
             id: Self::unique_id(&cfg.name),
             cfg,

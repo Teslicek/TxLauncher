@@ -1,5 +1,5 @@
-//! Main window laid out like Prism Launcher: toolbar on top, instance icons in the middle,
-//! instance actions on the right, status bar at the bottom.
+//! Single-window UI styled after Prism Launcher's Dark theme: toolbar on top, instances listed on
+//! the left, and the selected instance's pages (or the settings) filling the rest of the window.
 
 mod dialogs;
 mod edit;
@@ -24,7 +24,6 @@ use crate::modrinth::{SearchResponse, Version};
 use crate::mods::ModEntry;
 use crate::mojang::VersionManifest;
 use crate::net::Progress;
-use crate::{paths, util};
 
 pub use edit::EditPage;
 pub use settings::SettingsPage;
@@ -68,28 +67,39 @@ pub enum Msg {
         result: Res<usize>,
     },
     Started {
-        inst: String,
+        run: u64,
         pid: u32,
     },
     Exited {
-        inst: String,
+        run: u64,
         result: Res<i32>,
     },
 }
 
-/// One launch of an instance. Kept after the game exits so its log stays viewable.
+/// One launch. An instance can have several at once (one per test account).
+/// Kept after the game exits so its log stays viewable.
 pub struct Session {
+    pub run: u64,
+    pub inst: String,
+    pub account: String,
     pub progress: Arc<Progress>,
     pub log: Arc<LogBuffer>,
     pub pid: Option<u32>,
-    pub started: Instant,
     pub running: bool,
+    /// Stopped with Kill, so exiting isn't treated as a crash.
+    pub killed: bool,
 }
 
 pub enum LoginState {
     Idle,
     Requesting,
     Waiting(DeviceCode),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Instance,
+    Settings(SettingsPage),
 }
 
 pub struct Toast {
@@ -108,6 +118,7 @@ pub struct App {
     pub accounts: AccountStore,
     pub instances: Vec<Instance>,
     pub selected: Option<String>,
+    pub view: View,
     pub icons: icons::IconCache,
 
     pub manifest: Option<VersionManifest>,
@@ -119,10 +130,10 @@ pub struct App {
     pub java_scanning: bool,
     pub java_installing: bool,
 
-    pub sessions: HashMap<String, Session>,
+    pub sessions: Vec<Session>,
+    next_run: u64,
 
-    pub edit: Option<edit::EditState>,
-    pub settings: Option<SettingsPage>,
+    pub edit: edit::EditState,
     pub dialog: Option<dialogs::Dialog>,
 
     pub login: LoginState,
@@ -157,6 +168,7 @@ impl App {
             accounts: AccountStore::load(),
             selected: instances.first().map(|i| i.id.clone()),
             instances,
+            view: View::Instance,
             icons: icons::IconCache::default(),
             manifest: None,
             manifest_error: None,
@@ -165,9 +177,9 @@ impl App {
             javas: Vec::new(),
             java_scanning: false,
             java_installing: false,
-            sessions: HashMap::new(),
-            edit: None,
-            settings: None,
+            sessions: Vec::new(),
+            next_run: 1,
+            edit: edit::EditState::default(),
             dialog: None,
             login: LoginState::Idle,
             offline_name: String::new(),
@@ -249,18 +261,20 @@ impl App {
             .is_none_or(|s| !self.instances.iter().any(|i| &i.id == s))
         {
             self.selected = self.instances.first().map(|i| i.id.clone());
-        }
-        if self
-            .edit
-            .as_ref()
-            .is_some_and(|e| !self.instances.iter().any(|i| i.id == e.inst))
-        {
-            self.edit = None;
+            self.edit.reset();
         }
     }
 
     pub fn instance(&self, id: &str) -> Option<&Instance> {
         self.instances.iter().find(|i| i.id == id)
+    }
+
+    pub fn select(&mut self, id: &str) {
+        if self.selected.as_deref() != Some(id) {
+            self.edit.reset();
+        }
+        self.selected = Some(id.to_string());
+        self.view = View::Instance;
     }
 
     /// Changes an instance's config and saves it.
@@ -275,8 +289,11 @@ impl App {
         }
     }
 
-    pub fn is_running(&self, id: &str) -> bool {
-        self.sessions.get(id).is_some_and(|s| s.running)
+    pub fn running_count(&self, id: &str) -> usize {
+        self.sessions
+            .iter()
+            .filter(|s| s.inst == id && s.running)
+            .count()
     }
 
     pub fn refresh_mods(&mut self, inst: &Instance) {
@@ -293,36 +310,58 @@ impl App {
         });
     }
 
-    pub fn open_edit(&mut self, id: &str, page: EditPage) {
-        self.edit = Some(edit::EditState::new(id, page));
-    }
-
-    pub fn launch(&mut self, id: &str, verify: bool) {
-        if self.is_running(id) {
-            return;
-        }
+    /// Starts the instance as the account with this uuid (the default account when None).
+    /// An instance can run several times in parallel; each run is its own `Session`.
+    pub fn launch(&mut self, id: &str, account: Option<&str>, verify: bool) {
         let Some(inst) = self.instance(id).cloned() else {
             return;
         };
-        let Some(account) = self.accounts.selected().cloned() else {
+        let account = match account {
+            Some(uuid) => self
+                .accounts
+                .accounts
+                .iter()
+                .find(|a| a.uuid == uuid)
+                .cloned(),
+            None => self.accounts.selected().cloned(),
+        };
+        let Some(account) = account else {
             self.toast("Add an account first.", true);
-            self.settings = Some(SettingsPage::Accounts);
+            self.view = View::Settings(SettingsPage::Accounts);
             return;
         };
+        let run = self.next_run;
+        self.next_run += 1;
+        // A second copy running as the same account gets its own log file.
+        let same = self
+            .sessions
+            .iter()
+            .filter(|s| s.inst == id && s.account == account.name && s.running)
+            .count();
+        let log_name = if same == 0 {
+            account.name.clone()
+        } else {
+            format!("{}-{}", account.name, same + 1)
+        };
         let session = Session {
+            run,
+            inst: id.to_string(),
+            account: account.name.clone(),
             progress: Arc::new(Progress::default()),
-            log: Arc::new(LogBuffer::with_file(&inst.launch_log())),
+            log: Arc::new(LogBuffer::with_file(&inst.launch_log(&log_name))),
             pid: None,
-            started: Instant::now(),
             running: true,
+            killed: false,
         };
         let (progress, log) = (session.progress.clone(), session.log.clone());
-        self.sessions.insert(id.to_string(), session);
+        self.sessions.push(session);
+        if self.selected.as_deref() == Some(id) {
+            self.edit.log_run = Some(run);
+        }
 
         let cfg = self.cfg.clone();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
-        let inst_id = id.to_string();
         self.spawn(async move {
             let result = async {
                 let mut account = account;
@@ -332,20 +371,17 @@ impl App {
                     let _ = tx.send(Msg::AccountRefreshed(account.clone()));
                 }
                 log.launcher(format!(
-                    "Launching {} ({} {})",
+                    "Launching {} ({} {}) as {}",
                     inst.cfg.name,
                     inst.cfg.game_version,
-                    inst.cfg.loader.label()
+                    inst.cfg.loader.label(),
+                    account.name
                 ));
                 let prepared =
                     launch::prepare(&inst, &account, &cfg, &progress, &log, verify).await?;
                 progress.stage("Running");
-                let started_id = inst_id.clone();
                 launch::run(prepared, log.clone(), move |pid| {
-                    let _ = tx.send(Msg::Started {
-                        inst: started_id,
-                        pid,
-                    });
+                    let _ = tx.send(Msg::Started { run, pid });
                     ctx.request_repaint();
                 })
                 .await
@@ -355,10 +391,19 @@ impl App {
                 log.push(format!("Launch failed: {e:#}"), launch::Level::Error);
             }
             Msg::Exited {
-                inst: inst_id,
+                run,
                 result: result.map_err(err_str),
             }
         });
+    }
+
+    pub fn kill(&mut self, run: u64) {
+        if let Some(s) = self.sessions.iter_mut().find(|s| s.run == run)
+            && let Some(pid) = s.pid
+        {
+            s.killed = true;
+            launch::kill(pid);
+        }
     }
 
     fn handle(&mut self, msg: Msg, ctx: &egui::Context) {
@@ -468,47 +513,51 @@ impl App {
                     self.refresh_mods(&i);
                 }
             }
-            Msg::Started { inst, pid } => {
-                if let Some(s) = self.sessions.get_mut(&inst) {
-                    s.pid = Some(pid);
-                    s.started = Instant::now();
-                }
-                self.update_instance(&inst, |c| {
-                    c.last_played = Some(chrono::Utc::now().timestamp())
-                });
+            Msg::Started { run, pid } => {
+                let Some(s) = self.sessions.iter_mut().find(|s| s.run == run) else {
+                    return;
+                };
+                s.pid = Some(pid);
+                let inst = s.inst.clone();
                 if self.cfg.show_log_on_launch {
-                    self.open_edit(&inst, EditPage::Log);
+                    self.select(&inst);
+                    self.edit.page = EditPage::Log;
+                    self.edit.log_run = Some(run);
                 }
                 if self.cfg.close_on_launch {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
-            Msg::Exited { inst, result } => {
-                let mut played = 0;
-                if let Some(s) = self.sessions.get_mut(&inst) {
-                    s.running = false;
-                    if s.pid.is_some() {
-                        played = s.started.elapsed().as_secs();
-                    }
-                    s.pid = None;
-                }
-                self.update_instance(&inst, |c| c.play_time_secs += played);
-                match result {
-                    Err(e) => {
-                        self.toast(e, true);
-                        self.open_edit(&inst, EditPage::Log);
-                    }
-                    Ok(code) if code != 0 => {
-                        self.toast(format!("Game exited with code {code}"), true);
-                        self.open_edit(&inst, EditPage::Log);
-                    }
-                    Ok(_) => {}
+            Msg::Exited { run, result } => {
+                let Some(s) = self.sessions.iter_mut().find(|s| s.run == run) else {
+                    return;
+                };
+                s.running = false;
+                s.pid = None;
+                let (inst, account, killed) = (s.inst.clone(), s.account.clone(), s.killed);
+                let failed = !killed
+                    && match result {
+                        Err(e) => {
+                            self.toast(e, true);
+                            true
+                        }
+                        Ok(code) if code != 0 => {
+                            self.toast(format!("{account}: game exited with code {code}"), true);
+                            true
+                        }
+                        Ok(_) => false,
+                    };
+                // Like Prism, show the log when something went wrong.
+                if failed {
+                    self.select(&inst);
+                    self.edit.page = EditPage::Log;
+                    self.edit.log_run = Some(run);
                 }
             }
         }
     }
 
-    // ---- main window ----
+    // ---- layout ----
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         // Flat toolbar buttons that only show a frame on hover, as in Prism.
@@ -516,47 +565,18 @@ impl App {
         w.inactive.weak_bg_fill = Color32::TRANSPARENT;
         w.inactive.bg_stroke = egui::Stroke::NONE;
         ui.horizontal(|ui| {
-            if ui
-                .add(egui::Button::new("➕  Add Instance").frame(false))
-                .clicked()
-            {
+            if ui.button("➕  Add Instance").clicked() {
                 self.dialog = Some(dialogs::Dialog::new_instance(self));
             }
             ui.separator();
-            ui.menu_button("📁  Folders", |ui| {
-                if ui.button("View Instance Folder").clicked() {
-                    util::open_path(&paths::instances());
-                }
-                if ui.button("View Launcher Root Folder").clicked() {
-                    util::open_path(paths::root());
-                }
-                if ui.button("View Java Folder").clicked() {
-                    util::open_path(&paths::java());
-                }
-                if ui.button("View Icons Folder").clicked() {
-                    util::open_path(&paths::icons());
-                }
-            });
-            ui.separator();
-            if ui
-                .add(egui::Button::new("⚙  Settings").frame(false))
-                .clicked()
-            {
-                self.settings = Some(SettingsPage::Launcher);
+            let settings_open = matches!(self.view, View::Settings(_));
+            if ui.selectable_label(settings_open, "⚙  Settings").clicked() {
+                self.view = if settings_open {
+                    View::Instance
+                } else {
+                    View::Settings(SettingsPage::Launcher)
+                };
             }
-            ui.separator();
-            ui.menu_button("❓  Help", |ui| {
-                if ui.button("Source code").clicked() {
-                    let _ = open::that_detached("https://github.com/Teslicek/TxLauncher");
-                }
-                if ui.button("Reload instances").clicked() {
-                    self.reload_instances();
-                }
-                ui.label(
-                    RichText::new(format!("{} {}", paths::APP_NAME, paths::APP_VERSION))
-                        .color(theme::DIM_TEXT),
-                );
-            });
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = match self.accounts.selected() {
@@ -566,6 +586,7 @@ impl App {
                 let mut pick = None;
                 let mut manage = false;
                 ui.menu_button(label, |ui| {
+                    ui.label(RichText::new("Default account").color(theme::DIM_TEXT));
                     for a in &self.accounts.accounts {
                         let selected = self.accounts.selected().is_some_and(|s| s.uuid == a.uuid);
                         let text = if a.is_microsoft() {
@@ -578,9 +599,7 @@ impl App {
                             ui.close();
                         }
                     }
-                    if !self.accounts.accounts.is_empty() {
-                        ui.separator();
-                    }
+                    ui.separator();
                     if ui.button("Manage Accounts...").clicked() {
                         manage = true;
                         ui.close();
@@ -591,57 +610,20 @@ impl App {
                     self.save_accounts();
                 }
                 if manage {
-                    self.settings = Some(SettingsPage::Accounts);
+                    self.view = View::Settings(SettingsPage::Accounts);
                 }
             });
         });
     }
 
-    fn status_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            match self.selected.as_deref().and_then(|id| self.instance(id)) {
-                Some(inst) => match self.sessions.get(&inst.id).filter(|s| s.running) {
-                    Some(s) if s.pid.is_some() => {
-                        ui.label(format!(
-                            "{} is running ({} this session).",
-                            inst.cfg.name,
-                            util::format_duration(s.started.elapsed().as_secs())
-                        ));
-                    }
-                    Some(s) => {
-                        ui.label(s.progress.label());
-                    }
-                    None => {
-                        ui.label(format!(
-                            "Minecraft {}, {}, played for {}.",
-                            inst.cfg.game_version,
-                            inst.cfg.loader.label(),
-                            util::format_duration(inst.cfg.play_time_secs)
-                        ));
-                    }
-                },
-                None => {
-                    ui.label("No instance selected");
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let total: u64 = self.instances.iter().map(|i| i.cfg.play_time_secs).sum();
-                ui.label(format!("Total playtime: {}", util::format_duration(total)));
-            });
-        });
-    }
-
-    fn instance_grid(&mut self, ui: &mut egui::Ui) {
-        // Ungrouped (None) sorts first, like Prism.
+    fn instance_list(&mut self, ui: &mut egui::Ui) {
+        // Ungrouped instances first, then each group under a collapsible header.
         let mut groups: BTreeMap<Option<String>, Vec<usize>> = BTreeMap::new();
         for (i, inst) in self.instances.iter().enumerate() {
             groups
                 .entry(inst.cfg.group.clone().filter(|g| !g.is_empty()))
                 .or_default()
                 .push(i);
-        }
-        for list in groups.values_mut() {
-            list.sort_by_key(|&i| self.instances[i].cfg.name.to_lowercase());
         }
 
         let mut select = None;
@@ -651,28 +633,34 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
-                ui.add_space(4.0);
+                ui.spacing_mut().item_spacing.y = 1.0;
                 for (group, list) in &groups {
                     let collapsed = group
                         .as_ref()
                         .is_some_and(|g| self.cfg.collapsed_groups.contains(g));
                     if let Some(name) = group {
-                        // One clickable strip for the whole header: arrow, name, then a rule to the edge.
-                        let (rect, resp) =
-                            ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::click());
+                        ui.add_space(4.0);
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 22.0),
+                            egui::Sense::click(),
+                        );
                         let painter = ui.painter_at(rect);
                         let arrow = if collapsed { "⏵" } else { "⏷" };
                         let text = painter.text(
                             egui::pos2(rect.left() + 4.0, rect.center().y),
                             egui::Align2::LEFT_CENTER,
                             format!("{arrow} {name}"),
-                            egui::FontId::proportional(14.0),
-                            if resp.hovered() { theme::HIGHLIGHT } else { theme::TEXT },
+                            egui::FontId::proportional(13.5),
+                            if resp.hovered() {
+                                theme::HIGHLIGHT
+                            } else {
+                                theme::DIM_TEXT
+                            },
                         );
                         painter.hline(
-                            text.right() + 8.0..=rect.right() - 8.0,
+                            text.right() + 6.0..=rect.right() - 4.0,
                             rect.center().y,
-                            egui::Stroke::new(1.0, Color32::from_gray(80)),
+                            egui::Stroke::new(1.0, Color32::from_gray(70)),
                         );
                         if resp.clicked() {
                             toggle_group = Some(name.clone());
@@ -681,37 +669,27 @@ impl App {
                     if collapsed {
                         continue;
                     }
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                        for &i in list {
-                            let inst = self.instances[i].clone();
-                            let resp = self.tile(ui, &inst);
-                            if resp.clicked() {
-                                select = Some(inst.id.clone());
-                            }
-                            if resp.double_clicked() {
-                                launch = Some(inst.id.clone());
-                            }
-                            let running = self.is_running(&inst.id);
-                            resp.context_menu(|ui| {
-                                select = Some(inst.id.clone());
-                                if let Some(a) = instance_actions(ui, running, false) {
-                                    menu_action = Some((inst.id.clone(), a));
-                                    ui.close();
-                                }
-                            });
+                    for &i in list {
+                        let inst = self.instances[i].clone();
+                        let resp = self.list_row(ui, &inst);
+                        if resp.clicked() {
+                            select = Some(inst.id.clone());
                         }
-                    });
-                    ui.add_space(8.0);
+                        if resp.double_clicked() {
+                            launch = Some(inst.id.clone());
+                        }
+                        resp.context_menu(|ui| {
+                            select = Some(inst.id.clone());
+                            if let Some(a) = instance_menu(ui, &self.accounts) {
+                                menu_action = Some((inst.id.clone(), a));
+                                ui.close();
+                            }
+                        });
+                    }
                 }
                 if self.instances.is_empty() {
-                    ui.add_space(40.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new("No instances yet. Use \"Add Instance\" to create one.")
-                                .color(theme::DIM_TEXT),
-                        );
-                    });
+                    ui.add_space(20.0);
+                    ui.label(RichText::new("  No instances yet.").color(theme::DIM_TEXT));
                 }
             });
 
@@ -724,152 +702,115 @@ impl App {
             self.save_config();
         }
         if let Some(id) = select {
-            self.selected = Some(id);
+            self.select(&id);
         }
         if let Some(id) = launch {
-            self.launch(&id, false);
+            self.launch(&id, None, false);
         }
         if let Some((id, action)) = menu_action {
             self.run_action(&id, action);
         }
     }
 
-    fn tile(&mut self, ui: &mut egui::Ui, inst: &Instance) -> egui::Response {
-        const W: f32 = 100.0;
-        const H: f32 = 94.0;
-        const ICON: f32 = 48.0;
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(W, H), egui::Sense::click());
-        let selected = self.selected.as_deref() == Some(inst.id.as_str());
+    fn list_row(&mut self, ui: &mut egui::Ui, inst: &Instance) -> egui::Response {
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 42.0), egui::Sense::click());
+        let selected =
+            self.selected.as_deref() == Some(inst.id.as_str()) && self.view == View::Instance;
         let painter = ui.painter_at(rect);
-        if resp.hovered() && !selected {
-            painter.rect_filled(rect, 3.0, Color32::from_white_alpha(10));
-        }
-        let icon_rect = egui::Rect::from_center_size(
-            egui::pos2(rect.center().x, rect.top() + 6.0 + ICON / 2.0),
-            egui::vec2(ICON, ICON),
-        );
         if selected {
-            painter.rect_filled(
-                icon_rect.expand(3.0),
-                3.0,
-                theme::HIGHLIGHT.gamma_multiply(0.45),
-            );
+            painter.rect_filled(rect, 2.0, theme::HIGHLIGHT);
+        } else if resp.hovered() {
+            painter.rect_filled(rect, 2.0, Color32::from_white_alpha(12));
         }
+        let icon = egui::Rect::from_min_size(
+            rect.left_top() + egui::vec2(6.0, 5.0),
+            egui::vec2(32.0, 32.0),
+        );
         let tex = self.icons.get(ui.ctx(), &inst.cfg.icon);
         painter.image(
             tex,
-            icon_rect,
+            icon,
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
             Color32::WHITE,
         );
-        if self.is_running(&inst.id) {
-            let c = icon_rect.right_bottom() - egui::vec2(6.0, 6.0);
-            painter.circle(
-                c,
-                6.0,
-                Color32::from_rgb(60, 200, 60),
-                egui::Stroke::new(1.5, Color32::BLACK),
-            );
-        }
-
-        let mut job = egui::text::LayoutJob::simple(
-            inst.cfg.name.clone(),
-            egui::FontId::proportional(13.0),
-            if selected {
-                Color32::BLACK
-            } else {
-                theme::TEXT
-            },
-            W - 6.0,
-        );
-        job.wrap.max_rows = 2;
-        job.wrap.overflow_character = Some('…');
-        job.halign = egui::Align::Center;
-        let galley = painter.layout_job(job);
-        let text_pos = egui::pos2(rect.center().x, icon_rect.bottom() + 7.0);
-        if selected {
-            let r = egui::Rect::from_center_size(
-                egui::pos2(rect.center().x, text_pos.y + galley.size().y / 2.0),
-                galley.size() + egui::vec2(6.0, 2.0),
-            );
-            painter.rect_filled(r, 2.0, theme::HIGHLIGHT);
-        }
-        painter.galley(text_pos, galley, theme::TEXT);
-        resp.on_hover_text(format!(
-            "{}\nMinecraft {} ({})",
-            inst.cfg.name,
-            inst.cfg.game_version,
-            inst.cfg.loader.label()
-        ))
-    }
-
-    fn instance_panel(&mut self, ui: &mut egui::Ui) {
-        let Some(inst) = self
-            .selected
-            .as_deref()
-            .and_then(|id| self.instance(id))
-            .cloned()
-        else {
-            ui.add_space(20.0);
-            ui.vertical_centered(|ui| {
-                ui.label(RichText::new("No instance selected").color(theme::DIM_TEXT))
-            });
-            return;
+        let (main, dim) = if selected {
+            (Color32::BLACK, Color32::from_gray(40))
+        } else {
+            (theme::TEXT, theme::DIM_TEXT)
         };
-        ui.add_space(8.0);
-        ui.vertical_centered(|ui| {
-            let tex = self.icons.get(ui.ctx(), &inst.cfg.icon);
-            let img = egui::Image::new((tex, egui::vec2(64.0, 64.0)));
-            if ui
-                .add(egui::Button::image(img).frame(false))
-                .on_hover_text("Change icon")
-                .clicked()
-            {
-                self.dialog = Some(dialogs::Dialog::Icon {
-                    inst: inst.id.clone(),
-                });
-            }
-            if ui
-                .add(
-                    egui::Button::new(RichText::new(&inst.cfg.name).strong())
-                        .frame(false)
-                        .wrap(),
-                )
-                .on_hover_text("Rename")
-                .clicked()
-            {
-                self.dialog = Some(dialogs::Dialog::Rename {
-                    inst: inst.id.clone(),
-                    name: inst.cfg.name.clone(),
-                });
-            }
-        });
-        ui.add_space(6.0);
-        ui.separator();
-        if let Some(action) = instance_actions(ui, self.is_running(&inst.id), true) {
-            self.run_action(&inst.id, action);
+        let x = icon.right() + 8.0;
+        painter.text(
+            egui::pos2(x, rect.top() + 13.0),
+            egui::Align2::LEFT_CENTER,
+            &inst.cfg.name,
+            egui::FontId::proportional(14.0),
+            main,
+        );
+        painter.text(
+            egui::pos2(x, rect.top() + 30.0),
+            egui::Align2::LEFT_CENTER,
+            format!("{}  {}", inst.cfg.game_version, inst.cfg.loader.label()),
+            egui::FontId::proportional(11.5),
+            dim,
+        );
+        let running = self.running_count(&inst.id);
+        if running > 0 {
+            let badge = if running == 1 {
+                "▶".to_string()
+            } else {
+                format!("▶ {running}")
+            };
+            painter.text(
+                egui::pos2(rect.right() - 8.0, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                badge,
+                egui::FontId::proportional(13.0),
+                if selected {
+                    Color32::from_rgb(0, 90, 0)
+                } else {
+                    theme::HIGHLIGHT
+                },
+            );
         }
+        resp
     }
 
-    fn run_action(&mut self, id: &str, action: Action) {
+    pub fn run_action(&mut self, id: &str, action: Action) {
         let Some(inst) = self.instance(id).cloned() else {
             return;
         };
         match action {
-            Action::Launch => self.launch(id, false),
-            Action::Kill => {
-                if let Some(pid) = self.sessions.get(id).and_then(|s| s.pid) {
-                    launch::kill(pid);
+            Action::Launch(account) => self.launch(id, account.as_deref(), false),
+            Action::KillAll => {
+                let runs: Vec<u64> = self
+                    .sessions
+                    .iter()
+                    .filter(|s| s.inst == id && s.running)
+                    .map(|s| s.run)
+                    .collect();
+                for r in runs {
+                    self.kill(r);
                 }
             }
-            Action::Edit => self.open_edit(id, EditPage::Version),
+            Action::Rename => {
+                self.dialog = Some(dialogs::Dialog::Rename {
+                    inst: id.to_string(),
+                    name: inst.cfg.name.clone(),
+                })
+            }
+            Action::Icon => {
+                self.dialog = Some(dialogs::Dialog::Icon {
+                    inst: id.to_string(),
+                })
+            }
             Action::Group => {
                 self.dialog = Some(dialogs::Dialog::Group {
                     inst: id.to_string(),
                     group: inst.cfg.group.clone().unwrap_or_default(),
                 })
             }
-            Action::Folder => util::open_path(&inst.game_dir()),
+            Action::Folder => crate::util::open_path(&inst.game_dir()),
             Action::Copy => {
                 self.dialog = Some(dialogs::Dialog::Copy {
                     inst: id.to_string(),
@@ -881,10 +822,13 @@ impl App {
                     inst: id.to_string(),
                 })
             }
-            Action::Shortcut => match dialogs::create_shortcut(&inst) {
-                Ok(()) => self.toast("Shortcut created on the desktop", false),
-                Err(e) => self.toast(format!("{e:#}"), true),
-            },
+            Action::Shortcut => {
+                let account = self.accounts.selected().map(|a| a.name.clone());
+                match dialogs::create_shortcut(&inst, account.as_deref()) {
+                    Ok(()) => self.toast("Shortcut created on the desktop", false),
+                    Err(e) => self.toast(format!("{e:#}"), true),
+                }
+            }
         }
     }
 
@@ -896,7 +840,7 @@ impl App {
         }
         let mut dismiss = None;
         egui::Area::new(egui::Id::new("toasts"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, [-190.0, -36.0])
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-12.0, -12.0])
             .show(ctx, |ui| {
                 for (i, t) in self.toasts.iter().enumerate() {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
@@ -926,11 +870,13 @@ impl App {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Action {
-    Launch,
-    Kill,
-    Edit,
+#[derive(Clone)]
+pub enum Action {
+    /// Launch as the account with this uuid, or the default account.
+    Launch(Option<String>),
+    KillAll,
+    Rename,
+    Icon,
     Group,
     Folder,
     Copy,
@@ -938,32 +884,40 @@ enum Action {
     Shortcut,
 }
 
-/// The instance buttons, shared by the right-hand panel and the right-click menu.
-fn instance_actions(ui: &mut egui::Ui, running: bool, full_width: bool) -> Option<Action> {
+/// Right-click menu of an instance in the list.
+fn instance_menu(ui: &mut egui::Ui, accounts: &AccountStore) -> Option<Action> {
     let mut picked = None;
-    let mut item = |ui: &mut egui::Ui, text: &str, enabled: bool, action: Action| {
-        let mut button = egui::Button::new(text);
-        if full_width {
-            button = button.min_size(egui::vec2(ui.available_width(), 26.0));
+    if ui.button("▶  Launch").clicked() {
+        picked = Some(Action::Launch(None));
+    }
+    ui.menu_button("▶  Launch as", |ui| {
+        for a in &accounts.accounts {
+            if ui.button(&a.name).clicked() {
+                picked = Some(Action::Launch(Some(a.uuid.clone())));
+            }
         }
-        if ui.add_enabled(enabled, button).clicked() {
+    });
+    if ui.button("⏹  Kill all").clicked() {
+        picked = Some(Action::KillAll);
+    }
+    ui.separator();
+    for (label, action) in [
+        ("✏  Rename...", Action::Rename),
+        ("🖼  Change Icon...", Action::Icon),
+        ("🗀  Change Group...", Action::Group),
+        ("📂  Open Folder", Action::Folder),
+        ("🗐  Copy...", Action::Copy),
+    ] {
+        if ui.button(label).clicked() {
             picked = Some(action);
         }
-    };
-    item(ui, "▶  Launch", !running, Action::Launch);
-    item(ui, "⏹  Kill", running, Action::Kill);
-    if full_width {
-        ui.add_space(4.0);
-    } else {
-        ui.separator();
     }
-    item(ui, "✏  Edit...", true, Action::Edit);
-    item(ui, "🗀  Change Group...", true, Action::Group);
-    item(ui, "📁  Folder", true, Action::Folder);
-    item(ui, "🗐  Copy...", true, Action::Copy);
-    item(ui, "🗑  Delete", !running, Action::Delete);
-    if cfg!(windows) {
-        item(ui, "🔗  Create Shortcut", true, Action::Shortcut);
+    if cfg!(windows) && ui.button("🔗  Create Shortcut").clicked() {
+        picked = Some(Action::Shortcut);
+    }
+    ui.separator();
+    if ui.button("🗑  Delete").clicked() {
+        picked = Some(Action::Delete);
     }
     picked
 }
@@ -973,7 +927,7 @@ impl eframe::App for App {
         while let Ok(msg) = self.rx.try_recv() {
             self.handle(msg, ctx);
         }
-        if self.sessions.values().any(|s| s.running) {
+        if self.sessions.iter().any(|s| s.running) {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
     }
@@ -985,24 +939,20 @@ impl eframe::App for App {
                 egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(8, 6)),
             )
             .show(ui, |ui| self.toolbar(ui));
-        egui::Panel::bottom("status").show(ui, |ui| {
-            ui.add_space(2.0);
-            self.status_bar(ui);
-            ui.add_space(2.0);
-        });
-        egui::Panel::right("instance_panel")
-            .exact_size(180.0)
-            .show(ui, |ui| self.instance_panel(ui));
-        egui::CentralPanel::default()
+        egui::Panel::left("instances")
+            .resizable(true)
+            .default_size(240.0)
+            .size_range(180.0..=420.0)
             .frame(
                 egui::Frame::new()
                     .fill(theme::BASE)
-                    .inner_margin(egui::Margin::same(6)),
+                    .inner_margin(egui::Margin::same(4)),
             )
-            .show(ui, |ui| self.instance_grid(ui));
-
-        edit::window(self, &ctx);
-        settings::window(self, &ctx);
+            .show(ui, |ui| self.instance_list(ui));
+        egui::CentralPanel::default().show(ui, |ui| match self.view {
+            View::Settings(page) => settings::show(self, ui, page),
+            View::Instance => edit::show(self, ui),
+        });
         dialogs::show(self, &ctx);
         self.toasts(&ctx);
     }

@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, Color32, RichText};
 
-use super::{App, EditPage, icons, theme};
+use super::{App, icons, theme};
 use crate::fabric::LoaderInfo;
 use crate::instance::{Instance, InstanceConfig, Loader};
 use crate::{paths, util};
@@ -148,7 +148,6 @@ fn modal(
 }
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    launch_progress(app, ctx);
     let Some(mut dialog) = app.dialog.take() else {
         return;
     };
@@ -214,7 +213,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     if let Some(i) = app.instance(inst).cloned() {
                         match i.delete() {
                             Ok(()) => {
-                                app.sessions.remove(inst.as_str());
+                                app.sessions.retain(|s| s.inst != *inst);
                                 app.mods.remove(inst.as_str());
                                 app.reload_instances();
                             }
@@ -580,53 +579,23 @@ fn new_instance(app: &mut App, ctx: &egui::Context, ni: &mut NewInstance) -> boo
     !(done || closed)
 }
 
-/// Prism shows a small modal while the game is being prepared.
-fn launch_progress(app: &mut App, ctx: &egui::Context) {
-    let Some((id, session)) = app
-        .sessions
-        .iter()
-        .find(|(_, s)| s.running && s.pid.is_none())
-    else {
-        return;
-    };
-    let name = app
-        .instance(id)
-        .map(|i| i.cfg.name.clone())
-        .unwrap_or_default();
-    let (fraction, label) = (session.progress.fraction(), session.progress.label());
-    let id = id.clone();
-    let mut open_log = false;
-    egui::Modal::new(egui::Id::new("launching")).show(ctx, |ui| {
-        ui.set_width(380.0);
-        ui.label(RichText::new(format!("Launching {name}")).strong());
-        ui.add_space(4.0);
-        ui.label(&label);
-        ui.add(
-            egui::ProgressBar::new(fraction.unwrap_or(0.0))
-                .animate(fraction.is_none())
-                .desired_width(380.0),
-        );
-        ui.add_space(4.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Show log").clicked() {
-                open_log = true;
-            }
-        });
-    });
-    if open_log {
-        app.open_edit(&id, EditPage::Log);
-    }
-}
-
-/// Desktop shortcut that runs `txlauncher.exe --launch <instance>`, skipping the window entirely.
-pub fn create_shortcut(inst: &Instance) -> anyhow::Result<()> {
+/// Desktop shortcut that runs `txlauncher.exe --launch <instance> --account <name>`,
+/// skipping the window entirely.
+pub fn create_shortcut(inst: &Instance, account: Option<&str>) -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
+    let (link_name, arguments) = match account {
+        Some(a) => (
+            format!("{} ({a})", inst.cfg.name),
+            format!("--launch \"{}\" --account \"{a}\"", inst.id),
+        ),
+        None => (inst.cfg.name.clone(), format!("--launch \"{}\"", inst.id)),
+    };
     let esc = |s: &str| s.replace('\'', "''");
     let script = format!(
-        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\\{}.lnk');$s.TargetPath='{}';$s.Arguments='--launch \"{}\"';$s.WorkingDirectory='{}';$s.Save()",
-        esc(&util::sanitize_name(&inst.cfg.name)),
+        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\\{}.lnk');$s.TargetPath='{}';$s.Arguments='{}';$s.WorkingDirectory='{}';$s.Save()",
+        esc(&util::sanitize_name(&link_name)),
         esc(&exe.to_string_lossy()),
-        esc(&inst.id),
+        esc(&arguments),
         esc(&exe
             .parent()
             .map(|p| p.to_string_lossy().to_string())

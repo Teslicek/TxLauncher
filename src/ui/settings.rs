@@ -3,7 +3,7 @@
 use eframe::egui::{self, Color32, RichText};
 
 use super::dialogs::table_row;
-use super::{App, LoginState, Msg, err_str, theme};
+use super::{App, LoginState, Msg, View, err_str, theme};
 use crate::accounts::{self, Account};
 use crate::{java, net, paths, util};
 
@@ -28,57 +28,48 @@ fn side_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
     .clicked()
 }
 
-pub fn window(app: &mut App, ctx: &egui::Context) {
-    let Some(page) = app.settings else { return };
-    let builder = egui::ViewportBuilder::default()
-        .with_title(format!("{} Settings", paths::APP_NAME))
-        .with_inner_size([820.0, 540.0])
-        .with_min_inner_size([600.0, 380.0]);
-    let mut close = false;
-    ctx.show_viewport_immediate(
-        egui::ViewportId::from_hash_of("settings"),
-        builder,
-        |ui, _class| {
-            if ui.input(|i| i.viewport().close_requested()) {
-                close = true;
-            }
-            egui::Panel::left("settings_pages")
-                .exact_size(160.0)
-                .frame(egui::Frame::new().fill(theme::BASE).inner_margin(6))
-                .show(ui, |ui| {
-                    for (p, label) in PAGES {
-                        if table_row(ui, page == *p, &[label], &[150.0]).clicked() {
-                            app.settings = Some(*p);
-                            if *p == SettingsPage::Java && app.javas.is_empty() {
-                                app.scan_java();
-                            }
-                        }
+/// Settings fill the main area, with the same page list as an instance.
+pub fn show(app: &mut App, ui: &mut egui::Ui, page: SettingsPage) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("⚙").size(30.0));
+        ui.vertical(|ui| {
+            ui.add_space(4.0);
+            ui.label(RichText::new("Settings").size(19.0).strong());
+            ui.label(
+                RichText::new(format!("{} {}", paths::APP_NAME, paths::APP_VERSION))
+                    .color(theme::DIM_TEXT),
+            );
+        });
+    });
+    ui.add_space(4.0);
+    egui::Panel::left("settings_pages")
+        .exact_size(160.0)
+        .frame(
+            egui::Frame::new()
+                .fill(theme::BASE)
+                .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                .inner_margin(4),
+        )
+        .show(ui, |ui| {
+            for (p, label) in PAGES {
+                if table_row(ui, page == *p, &[label], &[150.0]).clicked() {
+                    app.view = View::Settings(*p);
+                    if *p == SettingsPage::Java && app.javas.is_empty() {
+                        app.scan_java();
                     }
-                });
-            egui::Panel::bottom("settings_bottom")
-                .exact_size(38.0)
-                .show(ui, |ui| {
-                    ui.add_space(4.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(egui::Button::new("Close").min_size(egui::vec2(80.0, 24.0)))
-                            .clicked()
-                        {
-                            close = true;
-                        }
-                    });
-                    ui.add_space(4.0);
-                });
-            egui::CentralPanel::default().show(ui, |ui| match page {
-                SettingsPage::Launcher => launcher_page(app, ui),
-                SettingsPage::Java => java_page(app, ui),
-                SettingsPage::Accounts => accounts_page(app, ui),
-            });
-        },
-    );
-    if close {
-        app.settings = None;
-    }
+                }
+            }
+        });
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().inner_margin(egui::Margin {
+            left: 10,
+            ..Default::default()
+        }))
+        .show(ui, |ui| match page {
+            SettingsPage::Launcher => launcher_page(app, ui),
+            SettingsPage::Java => java_page(app, ui),
+            SettingsPage::Accounts => accounts_page(app, ui),
+        });
 }
 
 fn title(ui: &mut egui::Ui, text: &str) {

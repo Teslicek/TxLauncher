@@ -1,4 +1,5 @@
-//! "Edit Instance" window: a separate OS window with a page list on the left, like Prism.
+//! The selected instance, shown in the main window: a header with the launch controls and the
+//! running copies, then Prism's page list (Version, Mods, logs, Settings) and the page itself.
 
 use eframe::egui::{self, Color32, RichText};
 use std::collections::HashSet;
@@ -6,7 +7,7 @@ use std::io::Read;
 use std::path::PathBuf;
 
 use super::dialogs::table_row;
-use super::{App, Msg, err_str, theme};
+use super::{Action, App, Msg, err_str, theme};
 use crate::fabric::LoaderInfo;
 use crate::instance::{Instance, Loader};
 use crate::launch::{self, Level};
@@ -37,8 +38,9 @@ pub struct VersionDraft {
 }
 
 pub struct EditState {
-    pub inst: String,
     pub page: EditPage,
+    /// Which run's output the Minecraft Log page shows.
+    pub log_run: Option<u64>,
     browse: bool,
     mod_filter: String,
     selected_mods: HashSet<PathBuf>,
@@ -48,11 +50,11 @@ pub struct EditState {
     version: Option<VersionDraft>,
 }
 
-impl EditState {
-    pub fn new(inst: &str, page: EditPage) -> Self {
+impl Default for EditState {
+    fn default() -> Self {
         Self {
-            inst: inst.to_string(),
-            page,
+            page: EditPage::Version,
+            log_run: None,
             browse: false,
             mod_filter: String::new(),
             selected_mods: HashSet::new(),
@@ -64,8 +66,19 @@ impl EditState {
     }
 }
 
+impl EditState {
+    /// Clears per-instance state when another instance is selected; the open page stays.
+    pub fn reset(&mut self) {
+        let page = self.page;
+        *self = Self {
+            page,
+            ..Self::default()
+        };
+    }
+}
+
 pub fn loaders_arrived(app: &mut App, game: &str, list: &[LoaderInfo]) {
-    if let Some(d) = app.edit.as_mut().and_then(|e| e.version.as_mut())
+    if let Some(d) = app.edit.version.as_mut()
         && d.game == game
         && d.loader.is_empty()
     {
@@ -92,80 +105,191 @@ fn side_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
     .clicked()
 }
 
-pub fn window(app: &mut App, ctx: &egui::Context) {
-    let Some(state) = app.edit.as_ref() else {
+pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    let Some(inst) = app
+        .selected
+        .as_deref()
+        .and_then(|id| app.instance(id))
+        .cloned()
+    else {
+        ui.centered_and_justified(|ui| {
+            ui.label(
+                RichText::new("Use \"Add Instance\" to create an instance.").color(theme::DIM_TEXT),
+            )
+        });
         return;
     };
-    let Some(inst) = app.instance(&state.inst).cloned() else {
-        app.edit = None;
-        return;
-    };
-    let builder = egui::ViewportBuilder::default()
-        .with_title(format!("Edit Instance ({})", inst.cfg.name))
-        .with_inner_size([900.0, 580.0])
-        .with_min_inner_size([640.0, 400.0]);
-    let mut close = false;
-    ctx.show_viewport_immediate(
-        egui::ViewportId::from_hash_of("edit_instance"),
-        builder,
-        |ui, _class| {
-            if ui.input(|i| i.viewport().close_requested()) {
-                close = true;
+    header(app, ui, &inst);
+    ui.add_space(4.0);
+
+    egui::Panel::left("pages")
+        .exact_size(160.0)
+        .frame(
+            egui::Frame::new()
+                .fill(theme::BASE)
+                .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                .inner_margin(4),
+        )
+        .show(ui, |ui| {
+            let fabric = matches!(inst.cfg.loader, Loader::Fabric { .. });
+            for (page, label) in PAGES {
+                if *page == EditPage::Mods && !fabric {
+                    continue;
+                }
+                if table_row(ui, app.edit.page == *page, &[label], &[150.0]).clicked() {
+                    app.edit.page = *page;
+                }
             }
-            egui::Panel::left("edit_pages")
-                .exact_size(170.0)
-                .frame(egui::Frame::new().fill(theme::BASE).inner_margin(6))
-                .show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        let tex = app.icons.get(ui.ctx(), &inst.cfg.icon);
-                        ui.add(egui::Image::new((tex, egui::vec2(40.0, 40.0))));
-                        ui.label(RichText::new(&inst.cfg.name).strong());
-                    });
-                    ui.add_space(6.0);
-                    let current = app.edit.as_ref().map(|e| e.page);
-                    for (page, label) in PAGES {
-                        let fabric = matches!(inst.cfg.loader, Loader::Fabric { .. });
-                        if *page == EditPage::Mods && !fabric {
-                            continue;
-                        }
-                        if table_row(ui, current == Some(*page), &[label], &[160.0]).clicked()
-                            && let Some(e) = app.edit.as_mut()
-                        {
-                            e.page = *page;
-                        }
+        });
+    if app.edit.page == EditPage::Mods && !matches!(inst.cfg.loader, Loader::Fabric { .. }) {
+        app.edit.page = EditPage::Version;
+    }
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().inner_margin(egui::Margin {
+            left: 10,
+            ..Default::default()
+        }))
+        .show(ui, |ui| match app.edit.page {
+            EditPage::Version => version_page(app, ui, &inst),
+            EditPage::Mods => mods_page(app, ui, &inst),
+            EditPage::Log => log_page(app, ui, &inst),
+            EditPage::OtherLogs => other_logs_page(app, ui, &inst),
+            EditPage::Settings => settings_page(app, ui, &inst),
+        });
+}
+
+/// Icon, name and version on the left; Launch / Launch as on the right; running copies below.
+fn header(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
+    let mut action = None;
+    ui.horizontal(|ui| {
+        let tex = app.icons.get(ui.ctx(), &inst.cfg.icon);
+        let img = egui::Image::new((tex, egui::vec2(48.0, 48.0)));
+        if ui
+            .add(egui::Button::image(img).frame(false))
+            .on_hover_text("Change icon")
+            .clicked()
+        {
+            action = Some(Action::Icon);
+        }
+        ui.vertical(|ui| {
+            ui.add_space(4.0);
+            if ui
+                .add(
+                    egui::Label::new(RichText::new(&inst.cfg.name).size(19.0).strong())
+                        .sense(egui::Sense::click()),
+                )
+                .on_hover_text("Rename")
+                .clicked()
+            {
+                action = Some(Action::Rename);
+            }
+            ui.label(
+                RichText::new(format!(
+                    "Minecraft {}  ·  {}",
+                    inst.cfg.game_version,
+                    inst.cfg.loader.label()
+                ))
+                .color(theme::DIM_TEXT),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.menu_button(RichText::new("Launch as  ⏷").size(15.0), |ui| {
+                if app.accounts.accounts.is_empty() {
+                    ui.label("No accounts");
+                }
+                for a in &app.accounts.accounts {
+                    let label = if a.is_microsoft() {
+                        a.name.clone()
+                    } else {
+                        format!("{} (offline)", a.name)
+                    };
+                    if ui.button(label).clicked() {
+                        action = Some(Action::Launch(Some(a.uuid.clone())));
                     }
-                });
-            egui::Panel::bottom("edit_bottom")
-                .exact_size(38.0)
-                .show(ui, |ui| {
-                    ui.add_space(4.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(egui::Button::new("Close").min_size(egui::vec2(80.0, 24.0)))
-                            .clicked()
-                        {
-                            close = true;
-                        }
-                        if ui.button("Open Folder").clicked() {
-                            util::open_path(&inst.game_dir());
-                        }
-                    });
-                    ui.add_space(4.0);
-                });
-            egui::CentralPanel::default().show(ui, |ui| {
-                let page = app.edit.as_ref().map_or(EditPage::Version, |e| e.page);
-                match page {
-                    EditPage::Version => version_page(app, ui, &inst),
-                    EditPage::Mods => mods_page(app, ui, &inst),
-                    EditPage::Log => log_page(app, ui, &inst),
-                    EditPage::OtherLogs => other_logs_page(app, ui, &inst),
-                    EditPage::Settings => settings_page(app, ui, &inst),
                 }
             });
-        },
-    );
-    if close {
-        app.edit = None;
+            let launch =
+                egui::Button::new(RichText::new("▶  Launch").size(15.0).color(Color32::BLACK))
+                    .fill(theme::HIGHLIGHT);
+            let tip = app
+                .accounts
+                .selected()
+                .map(|a| format!("Launch as {}", a.name))
+                .unwrap_or_default();
+            if ui
+                .add(launch.min_size(egui::vec2(110.0, 30.0)))
+                .on_hover_text(tip)
+                .clicked()
+            {
+                action = Some(Action::Launch(None));
+            }
+        });
+    });
+
+    // One line per running copy, each with its own Kill button.
+    // (run, account, pid, progress label, progress fraction)
+    type RunLine = (u64, String, Option<u32>, String, Option<f32>);
+    let runs: Vec<RunLine> = app
+        .sessions
+        .iter()
+        .filter(|s| s.inst == inst.id && s.running)
+        .map(|s| {
+            (
+                s.run,
+                s.account.clone(),
+                s.pid,
+                s.progress.label(),
+                s.progress.fraction(),
+            )
+        })
+        .collect();
+    let mut kill = None;
+    let mut show_log = None;
+    for (run, account, pid, label, fraction) in &runs {
+        egui::Frame::new()
+            .fill(theme::BASE)
+            .inner_margin(egui::Margin::symmetric(8, 3))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("▶ {account}"))
+                            .color(theme::HIGHLIGHT)
+                            .strong(),
+                    );
+                    if pid.is_some() {
+                        ui.label(RichText::new("running").color(theme::DIM_TEXT));
+                    } else {
+                        ui.add(
+                            egui::ProgressBar::new(fraction.unwrap_or(0.0))
+                                .text(label.as_str())
+                                .animate(fraction.is_none())
+                                .desired_width(300.0),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(pid.is_some(), egui::Button::new("Kill"))
+                            .clicked()
+                        {
+                            kill = Some(*run);
+                        }
+                        if ui.button("Log").clicked() {
+                            show_log = Some(*run);
+                        }
+                    });
+                });
+            });
+    }
+    if let Some(r) = kill {
+        app.kill(r);
+    }
+    if let Some(r) = show_log {
+        app.edit.page = EditPage::Log;
+        app.edit.log_run = Some(r);
+    }
+    if let Some(a) = action {
+        app.run_action(&inst.id, a);
     }
 }
 
@@ -173,7 +297,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
 
 fn version_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
     page_title(ui, "Version");
-    let running = app.is_running(&inst.id);
+    let running = app.running_count(&inst.id) > 0;
     let mut action = None;
     egui::Panel::right("version_buttons")
         .exact_size(170.0)
@@ -226,7 +350,7 @@ fn version_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
         });
 
     let Some(action) = action else { return };
-    let edit = app.edit.as_mut().unwrap();
+    let edit = &mut app.edit;
     match action {
         "change" | "fabric" => {
             let (fabric, loader) = match &inst.cfg.loader {
@@ -241,7 +365,7 @@ fn version_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
             });
         }
         "remove" => app.update_instance(&inst.id, |c| c.loader = Loader::Vanilla),
-        "repair" => app.launch(&inst.id, true),
+        "repair" => app.launch(&inst.id, None, true),
         _ => {}
     }
 }
@@ -265,7 +389,7 @@ fn header_row(ui: &mut egui::Ui, cells: &[&str], widths: &[f32]) {
 }
 
 fn version_editor(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
-    let Some(draft) = app.edit.as_mut().and_then(|e| e.version.as_mut()) else {
+    let Some(draft) = app.edit.version.as_mut() else {
         return;
     };
     let mut want_loaders = None;
@@ -358,7 +482,7 @@ fn version_editor(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
         app.request_fabric_loaders(&g);
     }
     if apply {
-        let draft = app.edit.as_mut().unwrap().version.take().unwrap();
+        let draft = app.edit.version.take().unwrap();
         app.update_instance(&inst.id, |c| {
             c.game_version = draft.game;
             c.loader = if draft.fabric {
@@ -370,7 +494,7 @@ fn version_editor(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
             };
         });
     } else if cancel {
-        app.edit.as_mut().unwrap().version = None;
+        app.edit.version = None;
     }
 }
 
@@ -384,7 +508,7 @@ fn loader_name(inst: &Instance) -> &'static str {
 }
 
 fn mods_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
-    if app.edit.as_ref().is_some_and(|e| e.browse) {
+    if app.edit.browse {
         return browse_page(app, ui, inst);
     }
     page_title(ui, "Mods");
@@ -393,7 +517,7 @@ fn mods_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
     }
     let busy = app.update_busy.contains(&inst.id);
     let list = app.mods.get(&inst.id).cloned().unwrap_or_default();
-    let edit = app.edit.as_mut().unwrap();
+    let edit = &mut app.edit;
     let selected: Vec<_> = list
         .iter()
         .filter(|m| edit.selected_mods.contains(&m.path))
@@ -448,7 +572,7 @@ fn mods_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
                 });
                 ui.add_space(4.0);
             }
-            let edit = app.edit.as_mut().unwrap();
+            let edit = &mut app.edit;
             ui.horizontal(|ui| {
                 ui.label("Filter:");
                 ui.add(
@@ -537,7 +661,7 @@ fn mods_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
     }
     match action {
         Some("download") => {
-            app.edit.as_mut().unwrap().browse = true;
+            app.edit.browse = true;
             if app.search_for != inst.id {
                 app.search_results = None;
             }
@@ -565,7 +689,7 @@ fn mods_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
                     app.toast(format!("{e:#}"), true);
                 }
             }
-            app.edit.as_mut().unwrap().selected_mods.clear();
+            app.edit.selected_mods.clear();
             app.refresh_mods(inst);
         }
         Some(a @ ("enable" | "disable")) => {
@@ -573,7 +697,7 @@ fn mods_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
                 let _ = crate::mods::set_enabled(m, a == "enable");
             }
             // Paths change when a mod is renamed to/from .disabled.
-            app.edit.as_mut().unwrap().selected_mods.clear();
+            app.edit.selected_mods.clear();
             app.refresh_mods(inst);
         }
         Some("folder") => util::open_path(&inst.mods_dir()),
@@ -675,7 +799,7 @@ fn start_search(app: &mut App, inst: &Instance, offset: u32) {
 fn browse_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
     ui.horizontal(|ui| {
         if ui.button("⏴ Back").clicked() {
-            app.edit.as_mut().unwrap().browse = false;
+            app.edit.browse = false;
         }
         ui.label(
             RichText::new("Download mods from Modrinth")
@@ -864,9 +988,43 @@ fn log_view(ui: &mut egui::Ui, lines: &[(String, Level)], follow: bool) {
 
 fn log_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
     page_title(ui, "Minecraft Log");
-    let edit = app.edit.as_mut().unwrap();
+    // Runs of this instance, newest first. With several accounts running, pick whose log to see.
+    let runs: Vec<(u64, String, bool)> = app
+        .sessions
+        .iter()
+        .rev()
+        .filter(|s| s.inst == inst.id)
+        .map(|s| (s.run, s.account.clone(), s.running))
+        .collect();
+    let edit = &mut app.edit;
+    if edit
+        .log_run
+        .is_none_or(|r| !runs.iter().any(|(run, ..)| *run == r))
+    {
+        edit.log_run = runs.first().map(|(r, ..)| *r);
+    }
+    if runs.len() > 1 {
+        ui.horizontal_wrapped(|ui| {
+            for (run, account, running) in &runs {
+                let label = if *running {
+                    format!("▶ {account}")
+                } else {
+                    format!("{account} (exited)")
+                };
+                if ui
+                    .selectable_label(edit.log_run == Some(*run), label)
+                    .clicked()
+                {
+                    edit.log_run = Some(*run);
+                }
+            }
+        });
+    }
+    let session = edit
+        .log_run
+        .and_then(|r| app.sessions.iter().find(|s| s.run == r));
     let filter = edit.log_filter.to_lowercase();
-    let lines: Vec<(String, Level)> = match app.sessions.get(&inst.id) {
+    let lines: Vec<(String, Level)> = match session {
         Some(s) => s
             .log
             .lines
@@ -894,7 +1052,7 @@ fn log_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
             );
         }
         if ui.button("Clear").clicked()
-            && let Some(s) = app.sessions.get(&inst.id)
+            && let Some(s) = session
         {
             s.log.lines.lock().unwrap().clear();
         }
@@ -936,8 +1094,18 @@ fn log_files(inst: &Instance) -> Vec<PathBuf> {
         let latest = files.remove(i);
         files.insert(0, latest);
     }
-    if inst.launch_log().exists() {
-        files.push(inst.launch_log());
+    // Launcher output of the last run per account (launcher-<account>.log).
+    if let Ok(rd) = std::fs::read_dir(inst.dir()) {
+        let mut own: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("launcher-"))
+            })
+            .collect();
+        own.sort();
+        files.extend(own);
     }
     files
 }
@@ -945,7 +1113,7 @@ fn log_files(inst: &Instance) -> Vec<PathBuf> {
 fn other_logs_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
     page_title(ui, "Other Logs");
     let files = log_files(inst);
-    let edit = app.edit.as_mut().unwrap();
+    let edit = &mut app.edit;
     if edit.log_file.is_none()
         && let Some(first) = files.first()
         && let Ok(lines) = read_log_file(first)
@@ -1035,6 +1203,7 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
     let javas = app.javas.clone();
     let global = (app.cfg.min_memory_mb, app.cfg.max_memory_mb);
     let mut cfg = inst.cfg.clone();
+    let mut action = None;
     egui::ScrollArea::vertical().show(ui, |ui| {
         ui.label(RichText::new("Java").strong());
         egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -1150,7 +1319,36 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
                 );
             });
         });
+        ui.add_space(8.0);
+        ui.label(RichText::new("Instance").strong());
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                let group = inst.cfg.group.clone().unwrap_or_else(|| "none".into());
+                if ui.button(format!("Change Group... ({group})")).clicked() {
+                    action = Some(Action::Group);
+                }
+                if ui.button("Copy...").clicked() {
+                    action = Some(Action::Copy);
+                }
+                if ui.button("Open Folder").clicked() {
+                    action = Some(Action::Folder);
+                }
+                if cfg!(windows) && ui.button("Create Shortcut").clicked() {
+                    action = Some(Action::Shortcut);
+                }
+                if ui
+                    .button(RichText::new("Delete").color(Color32::from_rgb(255, 120, 120)))
+                    .clicked()
+                {
+                    action = Some(Action::Delete);
+                }
+            });
+        });
     });
+    if let Some(a) = action {
+        app.run_action(&inst.id, a);
+    }
     // Settings apply as they are changed, like Prism.
     if serde_json::to_string(&cfg).ok() != serde_json::to_string(&inst.cfg).ok() {
         app.update_instance(&inst.id, |c| *c = cfg);
