@@ -36,6 +36,9 @@ pub struct InstanceConfig {
     pub height: Option<u32>,
     /// Server to join on launch (host or host:port).
     pub join_server: String,
+    /// Built-in icon key, or `file:<name>` for a PNG in the icons folder.
+    pub icon: String,
+    pub group: Option<String>,
     pub last_played: Option<i64>,
     pub play_time_secs: u64,
 }
@@ -53,6 +56,8 @@ impl Default for InstanceConfig {
             width: None,
             height: None,
             join_server: String::new(),
+            icon: "grass".into(),
+            group: None,
             last_played: None,
             play_time_secs: 0,
         }

@@ -65,7 +65,9 @@ impl LogBuffer {
 }
 
 pub fn classify(line: &str, previous: Level) -> Level {
-    let head = &line[..line.len().min(120)];
+    // Only the prefix holds the level; cut on a char boundary so non-ASCII chat can't panic.
+    let end = line.char_indices().nth(120).map_or(line.len(), |(i, _)| i);
+    let head = &line[..end];
     if head.contains("/ERROR]")
         || head.contains("[ERROR]")
         || head.contains("/FATAL]")
@@ -74,8 +76,8 @@ pub fn classify(line: &str, previous: Level) -> Level {
         Level::Error
     } else if head.contains("/WARN]") || head.contains("[WARN]") {
         Level::Warn
-    } else if line.starts_with('\t') || line.starts_with("Caused by") || line.starts_with("\tat ") {
-        // Stack trace continuation keeps the level of the line it belongs to.
+    } else if previous != Level::Launcher && !line.is_empty() && !line.starts_with('[') {
+        // Lines without a "[time] [thread/LEVEL]" prefix continue the previous entry (stack traces).
         previous
     } else {
         Level::Info

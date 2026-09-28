@@ -40,6 +40,9 @@ pub fn versions() -> PathBuf {
 pub fn java() -> PathBuf {
     root().join("java")
 }
+pub fn icons() -> PathBuf {
+    root().join("icons")
+}
 pub fn cache() -> PathBuf {
     root().join("cache")
 }

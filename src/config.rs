@@ -13,6 +13,10 @@ pub struct Config {
     /// Close the launcher window once the game has started.
     pub close_on_launch: bool,
     pub show_snapshots: bool,
+    /// Instance groups folded shut in the main window.
+    pub collapsed_groups: Vec<String>,
+    /// Open the instance's log window when the game starts.
+    pub show_log_on_launch: bool,
 }
 
 impl Default for Config {
@@ -24,6 +28,8 @@ impl Default for Config {
             jvm_args: String::new(),
             close_on_launch: false,
             show_snapshots: false,
+            collapsed_groups: Vec::new(),
+            show_log_on_launch: false,
         }
     }
 }
