@@ -1,0 +1,605 @@
+//! Resolves a version, downloads what's missing, and starts the game.
+
+use anyhow::{Context, Result};
+use std::collections::{HashMap, VecDeque};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+use crate::accounts::Account;
+use crate::config::Config;
+use crate::instance::{Instance, Loader};
+use crate::mojang::{self, Argument, AssetIndex, Features, StringOrVec, VersionJson};
+use crate::{fabric, java, net, paths, util};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Level {
+    Launcher,
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct LogLine {
+    pub text: String,
+    pub level: Level,
+}
+
+const MAX_LOG_LINES: usize = 50_000;
+
+/// In-memory log of one launch, shared between the reader tasks and the UI.
+#[derive(Default)]
+pub struct LogBuffer {
+    pub lines: Mutex<VecDeque<LogLine>>,
+    file: Mutex<Option<std::fs::File>>,
+    /// Bumped on every push so the UI knows when to scroll.
+    pub version: std::sync::atomic::AtomicU64,
+}
+
+impl LogBuffer {
+    pub fn with_file(path: &Path) -> Self {
+        let buf = Self::default();
+        *buf.file.lock().unwrap() = std::fs::File::create(path).ok();
+        buf
+    }
+
+    pub fn push(&self, text: impl Into<String>, level: Level) {
+        let text = text.into();
+        if let Some(f) = self.file.lock().unwrap().as_mut() {
+            let _ = writeln!(f, "{text}");
+        }
+        let mut lines = self.lines.lock().unwrap();
+        if lines.len() >= MAX_LOG_LINES {
+            lines.pop_front();
+        }
+        lines.push_back(LogLine { text, level });
+        self.version
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn launcher(&self, text: impl Into<String>) {
+        self.push(text, Level::Launcher);
+    }
+}
+
+pub fn classify(line: &str, previous: Level) -> Level {
+    let head = &line[..line.len().min(120)];
+    if head.contains("/ERROR]")
+        || head.contains("[ERROR]")
+        || head.contains("/FATAL]")
+        || line.starts_with("Exception")
+    {
+        Level::Error
+    } else if head.contains("/WARN]") || head.contains("[WARN]") {
+        Level::Warn
+    } else if line.starts_with('\t') || line.starts_with("Caused by") || line.starts_with("\tat ") {
+        // Stack trace continuation keeps the level of the line it belongs to.
+        previous
+    } else {
+        Level::Info
+    }
+}
+
+pub struct Prepared {
+    pub java: PathBuf,
+    pub args: Vec<String>,
+    pub game_dir: PathBuf,
+    /// Arguments with the access token blanked, for the log.
+    pub display: String,
+}
+
+pub async fn resolve_version(inst: &Instance, refresh: bool) -> Result<VersionJson> {
+    match &inst.cfg.loader {
+        Loader::Vanilla => mojang::vanilla_version(&inst.cfg.game_version, refresh).await,
+        Loader::Fabric { version } => {
+            fabric::version(&inst.cfg.game_version, version, refresh).await
+        }
+    }
+}
+
+/// Downloads everything the instance needs and builds the command line.
+/// `verify` re-hashes existing files and re-fetches version JSONs (the "Repair" button).
+pub async fn prepare(
+    inst: &Instance,
+    account: &Account,
+    cfg: &Config,
+    progress: &net::Progress,
+    log: &LogBuffer,
+    verify: bool,
+) -> Result<Prepared> {
+    progress.stage("Resolving version");
+    let version = resolve_version(inst, verify).await?;
+    let jar_id = version.jar.clone().unwrap_or_else(|| version.id.clone());
+
+    // Java first: the runtime download can run alongside nothing else, so do it before game files.
+    let java = match &inst.cfg.java_path {
+        Some(p) if p.exists() => p.clone(),
+        Some(p) => anyhow::bail!(
+            "The Java set for this instance does not exist: {}",
+            p.display()
+        ),
+        None => {
+            let component = version
+                .java_version
+                .as_ref()
+                .and_then(|j| j.component.clone())
+                .unwrap_or_else(|| {
+                    java::component_for(
+                        version.java_version.as_ref().map_or(8, |j| j.major_version),
+                    )
+                    .to_string()
+                });
+            java::ensure_runtime(&component, progress, verify).await?
+        }
+    };
+
+    // Libraries, natives and the client jar.
+    let mut downloads = Vec::new();
+    let mut classpath = Vec::new();
+    let mut natives = Vec::new();
+    for lib in version.libraries.iter().filter(|l| l.allowed()) {
+        if let Some(a) = lib.artifact() {
+            classpath.push(a.path.clone());
+            downloads.push(a.dl());
+        }
+        if let Some(n) = lib.native() {
+            natives.push((
+                n.path.clone(),
+                lib.extract.clone().unwrap_or_default().exclude,
+            ));
+            downloads.push(n.dl());
+        }
+    }
+    let client_jar = paths::versions()
+        .join(&jar_id)
+        .join(format!("{jar_id}.jar"));
+    let client = version
+        .downloads
+        .as_ref()
+        .and_then(|d| d.client.as_ref())
+        .context("version has no client download")?;
+    downloads.push(net::Dl::new(
+        &client.url,
+        client_jar.clone(),
+        client.sha1.clone(),
+        client.size,
+    ));
+    classpath.push(client_jar);
+
+    // Log4j config (also carries Mojang's Log4Shell fix for old versions).
+    let mut log_arg = None;
+    if let Some(lc) = version.logging.as_ref().and_then(|l| l.client.as_ref()) {
+        let path = paths::assets().join("log_configs").join(&lc.file.id);
+        downloads.push(net::Dl::new(
+            &lc.file.url,
+            path.clone(),
+            Some(lc.file.sha1.clone()),
+            Some(lc.file.size),
+        ));
+        log_arg = Some((lc.argument.clone(), path));
+    }
+
+    progress.stage("Downloading libraries");
+    net::download_many(downloads, progress, verify).await?;
+
+    // Assets.
+    let asset_ref = version
+        .asset_index
+        .as_ref()
+        .context("version has no asset index")?;
+    let index_path = paths::assets()
+        .join("indexes")
+        .join(format!("{}.json", asset_ref.id));
+    net::download_many(
+        vec![net::Dl::new(
+            &asset_ref.url,
+            index_path.clone(),
+            Some(asset_ref.sha1.clone()),
+            Some(asset_ref.size),
+        )],
+        progress,
+        verify,
+    )
+    .await?;
+    let index: AssetIndex = util::read_json(&index_path)?;
+    let objects = paths::assets().join("objects");
+    progress.stage("Downloading assets");
+    let asset_dls = index
+        .objects
+        .values()
+        .map(|o| {
+            net::Dl::new(
+                format!("{}{}", mojang::RESOURCES_URL, o.rel_path()),
+                objects.join(o.rel_path()),
+                Some(o.hash.clone()),
+                Some(o.size),
+            )
+        })
+        .collect();
+    net::download_many(asset_dls, progress, verify).await?;
+
+    progress.stage("Preparing");
+    let game_dir = inst.game_dir();
+    std::fs::create_dir_all(&game_dir)?;
+    let game_assets = legacy_assets(&index, &asset_ref.id, &game_dir)?;
+
+    let natives_dir = inst.natives_dir();
+    extract_natives(&natives, &natives_dir)?;
+
+    let log_config = log_arg.and_then(|(arg, path)| {
+        plain_log_config(&path).map(|p| arg.replace("${path}", &p.to_string_lossy()))
+    });
+
+    // Argument substitution.
+    let sep = util::classpath_separator();
+    let cp = classpath
+        .iter()
+        .map(|p| p.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(sep);
+    let (width, height) = (inst.cfg.width, inst.cfg.height);
+    let features = Features {
+        custom_resolution: width.is_some() && height.is_some(),
+    };
+    let token = account.access_token().to_string();
+    let vars: HashMap<&str, String> = HashMap::from([
+        ("auth_player_name", account.name.clone()),
+        ("version_name", version.id.clone()),
+        ("game_directory", game_dir.to_string_lossy().into()),
+        ("assets_root", paths::assets().to_string_lossy().into()),
+        ("game_assets", game_assets.to_string_lossy().into()),
+        ("assets_index_name", asset_ref.id.clone()),
+        ("auth_uuid", account.uuid.clone()),
+        ("auth_access_token", token.clone()),
+        ("auth_session", format!("token:{token}:{}", account.uuid)),
+        ("auth_xuid", "0".into()),
+        ("clientid", "0".into()),
+        ("user_type", account.user_type().into()),
+        ("user_properties", "{}".into()),
+        (
+            "version_type",
+            version.kind.clone().unwrap_or_else(|| "release".into()),
+        ),
+        ("natives_directory", natives_dir.to_string_lossy().into()),
+        ("launcher_name", paths::APP_NAME.into()),
+        ("launcher_version", paths::APP_VERSION.into()),
+        ("classpath", cp),
+        ("classpath_separator", sep.into()),
+        (
+            "library_directory",
+            paths::libraries().to_string_lossy().into(),
+        ),
+        ("resolution_width", width.unwrap_or(854).to_string()),
+        ("resolution_height", height.unwrap_or(480).to_string()),
+    ]);
+    let subst = |s: &str| -> String {
+        let mut out = s.to_string();
+        while let Some(start) = out.find("${") {
+            let Some(len) = out[start..].find('}') else {
+                break;
+            };
+            let key = &out[start + 2..start + len];
+            let val = vars.get(key).cloned().unwrap_or_default();
+            out.replace_range(start..start + len + 1, &val);
+            if val.contains("${") {
+                break;
+            }
+        }
+        out
+    };
+    let expand = |list: &[Argument], out: &mut Vec<String>| {
+        for a in list {
+            match a {
+                Argument::Plain(s) => out.push(subst(s)),
+                Argument::Ruled { rules, value } if mojang::rules_allow(rules, &features) => {
+                    match value {
+                        StringOrVec::One(s) => out.push(subst(s)),
+                        StringOrVec::Many(v) => out.extend(v.iter().map(|s| subst(s))),
+                    }
+                }
+                Argument::Ruled { .. } => {}
+            }
+        }
+    };
+
+    let min = inst.cfg.min_memory_mb.unwrap_or(cfg.min_memory_mb);
+    let max = inst.cfg.max_memory_mb.unwrap_or(cfg.max_memory_mb).max(min);
+    let mut args = vec![format!("-Xms{min}M"), format!("-Xmx{max}M")];
+    args.extend(cfg.jvm_args.split_whitespace().map(String::from));
+    args.extend(inst.cfg.jvm_args.split_whitespace().map(String::from));
+    match &log_config {
+        Some(a) => args.push(a.clone()),
+        None => args.push("-Dlog4j2.formatMsgNoLookups=true".into()),
+    }
+
+    let mut game_args = Vec::new();
+    match &version.arguments {
+        Some(a) if !a.jvm.is_empty() => {
+            expand(&a.jvm, &mut args);
+            expand(&a.game, &mut game_args);
+        }
+        other => {
+            args.push(subst("-Djava.library.path=${natives_directory}"));
+            args.push("-cp".into());
+            args.push(subst("${classpath}"));
+            if let Some(a) = other {
+                expand(&a.game, &mut game_args);
+            }
+        }
+    }
+    if let Some(legacy) = &version.minecraft_arguments {
+        game_args.extend(legacy.split_whitespace().map(subst));
+        if features.custom_resolution {
+            game_args.extend([
+                "--width".into(),
+                width.unwrap().to_string(),
+                "--height".into(),
+                height.unwrap().to_string(),
+            ]);
+        }
+    }
+    let server = inst.cfg.join_server.trim();
+    if !server.is_empty() {
+        let quick_play = version.arguments.as_ref().is_some_and(|a| {
+            a.game.iter().any(|g| matches!(g, Argument::Ruled { value: StringOrVec::Many(v), .. } if v.iter().any(|s| s == "--quickPlayMultiplayer")))
+        });
+        if quick_play {
+            game_args.extend(["--quickPlayMultiplayer".into(), server.to_string()]);
+        } else {
+            let (host, port) = server.split_once(':').unwrap_or((server, "25565"));
+            game_args.extend([
+                "--server".into(),
+                host.to_string(),
+                "--port".into(),
+                port.to_string(),
+            ]);
+        }
+    }
+
+    args.push(version.main_class.clone());
+    args.extend(game_args);
+
+    let display = args
+        .iter()
+        .map(|a| {
+            if !token.is_empty() && token != "0" && a.contains(&token) {
+                a.replace(&token, "<token>")
+            } else {
+                a.clone()
+            }
+        })
+        .map(|a| {
+            if a.len() > 300 {
+                format!("{}... ({} chars)", &a[..120], a.len())
+            } else {
+                a
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    log.launcher(format!("Java: {}", java.display()));
+    Ok(Prepared {
+        java,
+        args,
+        game_dir,
+        display,
+    })
+}
+
+/// Pre-1.7 asset layouts expect real file names instead of hashed objects.
+fn legacy_assets(index: &AssetIndex, id: &str, game_dir: &Path) -> Result<PathBuf> {
+    let target = if index.map_to_resources {
+        game_dir.join("resources")
+    } else if index.is_virtual {
+        paths::assets().join("virtual").join(id)
+    } else {
+        return Ok(paths::assets());
+    };
+    let objects = paths::assets().join("objects");
+    for (name, obj) in &index.objects {
+        let dest = target.join(name);
+        if dest
+            .metadata()
+            .map(|m| m.len() == obj.size)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if let Some(p) = dest.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        std::fs::copy(objects.join(obj.rel_path()), &dest)?;
+    }
+    Ok(target)
+}
+
+fn extract_natives(natives: &[(PathBuf, Vec<String>)], dir: &Path) -> Result<()> {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir)?;
+    for (jar, exclude) in natives {
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(jar)?)
+            .with_context(|| format!("opening {}", jar.display()))?;
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i)?;
+            let name = entry.name().to_string();
+            if entry.is_dir()
+                || name.starts_with("META-INF")
+                || exclude.iter().any(|e| name.starts_with(e.as_str()))
+            {
+                continue;
+            }
+            let Some(rel) = entry.enclosed_name() else {
+                continue;
+            };
+            let out = dir.join(rel);
+            if let Some(p) = out.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            std::io::copy(&mut entry, &mut std::fs::File::create(&out)?)?;
+        }
+    }
+    Ok(())
+}
+
+/// Mojang's configs print XML events to stdout. Swap the console layout for the file
+/// appender's plain pattern so the log view is readable. Returns None if the layout is unexpected.
+fn plain_log_config(path: &Path) -> Option<PathBuf> {
+    let xml = std::fs::read_to_string(path).ok()?;
+    let start = xml.find("<PatternLayout")?;
+    let end = start + xml[start..].find("/>")? + 2;
+    let pattern = &xml[start..end];
+    let mut replaced = false;
+    let mut out = xml.clone();
+    for tag in [
+        "<XMLLayout />",
+        "<XMLLayout/>",
+        "<LegacyXMLLayout />",
+        "<LegacyXMLLayout/>",
+    ] {
+        if out.contains(tag) {
+            out = out.replace(tag, pattern);
+            replaced = true;
+        }
+    }
+    if !replaced {
+        return None;
+    }
+    let plain = path.with_extension("plain.xml");
+    std::fs::write(&plain, out).ok()?;
+    Some(plain)
+}
+
+/// Starts the game, streams its output into `log`, and resolves when it exits.
+pub async fn run(
+    prepared: Prepared,
+    log: Arc<LogBuffer>,
+    on_start: impl FnOnce(u32),
+) -> Result<i32> {
+    log.launcher(format!(
+        "Command: {} {}",
+        prepared.java.display(),
+        prepared.display
+    ));
+    let mut cmd = tokio::process::Command::new(&prepared.java);
+    cmd.args(&prepared.args)
+        .current_dir(&prepared.game_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(false);
+    java::no_window(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("starting {}", prepared.java.display()))?;
+    on_start(child.id().unwrap_or(0));
+
+    let out = child.stdout.take().unwrap();
+    let err = child.stderr.take().unwrap();
+    let l1 = log.clone();
+    let t1 = tokio::spawn(async move {
+        let mut lines = BufReader::new(out).lines();
+        let mut prev = Level::Info;
+        while let Ok(Some(line)) = lines.next_line().await {
+            prev = classify(&line, prev);
+            l1.push(line, prev);
+        }
+    });
+    let l2 = log.clone();
+    let t2 = tokio::spawn(async move {
+        let mut lines = BufReader::new(err).lines();
+        let mut prev = Level::Warn;
+        while let Ok(Some(line)) = lines.next_line().await {
+            let lvl = classify(&line, prev);
+            prev = if lvl == Level::Info { Level::Warn } else { lvl };
+            l2.push(line, prev);
+        }
+    });
+    let status = child.wait().await?;
+    let _ = tokio::join!(t1, t2);
+    let code = status.code().unwrap_or(-1);
+    log.launcher(format!("Game exited with code {code}"));
+    Ok(code)
+}
+
+/// Starts the game with output going straight to `log_file`, for when the launcher exits right away.
+pub fn spawn_detached(prepared: Prepared, log_file: &Path) -> Result<()> {
+    let out = std::fs::File::create(log_file)?;
+    let err = out.try_clone()?;
+    let mut cmd = std::process::Command::new(&prepared.java);
+    cmd.args(&prepared.args)
+        .current_dir(&prepared.game_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(out)
+        .stderr(err);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.spawn()
+        .with_context(|| format!("starting {}", prepared.java.display()))?;
+    Ok(())
+}
+
+pub fn kill(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(0x0800_0000)
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn levels() {
+        assert_eq!(
+            classify("[12:00:00] [Render thread/WARN]: x", Level::Info),
+            Level::Warn
+        );
+        assert_eq!(
+            classify("[12:00:00] [main/ERROR]: boom", Level::Info),
+            Level::Error
+        );
+        assert_eq!(
+            classify("\tat net.minecraft.Foo", Level::Error),
+            Level::Error
+        );
+        assert_eq!(
+            classify("[12:00:00] [main/INFO]: hi", Level::Error),
+            Level::Info
+        );
+    }
+
+    #[test]
+    fn log_config() {
+        let dir = std::env::temp_dir().join("rl-logcfg-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("client-1.12.xml");
+        std::fs::write(
+            &p,
+            r#"<Configuration><Appenders><Console name="SysOut" target="SYSTEM_OUT"><XMLLayout /></Console>
+<RollingRandomAccessFile name="File"><PatternLayout pattern="[%d{HH:mm:ss}] [%t/%level]: %msg{nolookups}%n" /></RollingRandomAccessFile></Appenders></Configuration>"#,
+        )
+        .unwrap();
+        let out = std::fs::read_to_string(plain_log_config(&p).unwrap()).unwrap();
+        assert!(!out.contains("XMLLayout"));
+        assert_eq!(out.matches("PatternLayout").count(), 2);
+    }
+}
