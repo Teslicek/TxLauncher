@@ -286,6 +286,8 @@ pub fn new_instance_window(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.content_rect().center())
         .default_width(440.0)
         .show(ctx, |ui| {
             egui::Grid::new("new_inst")
@@ -315,7 +317,8 @@ pub fn new_instance_window(app: &mut App, ctx: &egui::Context) {
                         match (&app.manifest, &app.manifest_error) {
                             (Some(m), _) => {
                                 egui::ScrollArea::vertical()
-                                    .max_height(180.0)
+                                    .min_scrolled_height(200.0)
+                                    .max_height(200.0)
                                     .show(ui, |ui| {
                                         for v in m.versions.iter().filter(|v| {
                                             (ni.snapshots || v.kind == "release")

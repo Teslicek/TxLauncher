@@ -1,4 +1,4 @@
-# RustLauncher
+# TxLauncher
 
 A small Minecraft: Java Edition launcher written in Rust with an egui interface. It covers accounts, instances (vanilla and Fabric), Modrinth mods, logs and Java.
 
@@ -9,7 +9,7 @@ A small Minecraft: Java Edition launcher written in Rust with an egui interface.
 - Mods: installed list with enable/disable/delete, Modrinth search with required dependencies, one-click update check
 - Logs: live game output coloured by level, filter, and a viewer for older `logs/*.log(.gz)` files
 - Java: uses the runtime Mojang lists for each version (downloaded on demand), scans for installed Javas, per-instance override
-- `rustlauncher.exe --launch "<instance>"` starts an instance without opening the window; the Overview tab can create a desktop shortcut for it
+- `txlauncher.exe --launch "<instance>"` starts an instance without opening the window; the Overview tab can create a desktop shortcut for it
 
 Repeat launches don't touch the network (apart from refreshing an expired Microsoft token): version JSONs are reused from disk and existing files are checked by size. "Repair and play" re-hashes everything.
 
@@ -19,7 +19,7 @@ Repeat launches don't touch the network (apart from refreshing an expired Micros
 cargo build --release
 ```
 
-The exe ends up in `target/release/rustlauncher.exe`. Data goes to `%APPDATA%\RustLauncher`, or next to the exe if a `portable.txt` file is there, or to `LAUNCHER_HOME` if that variable is set.
+The exe ends up in `target/release/txlauncher.exe`. Data goes to `%APPDATA%\TxLauncher`, or next to the exe if a `portable.txt` file is there, or to `LAUNCHER_HOME` if that variable is set.
 
 ## Microsoft login
 

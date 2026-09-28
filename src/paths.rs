@@ -1,12 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const APP_NAME: &str = "RustLauncher";
+pub const APP_NAME: &str = "TxLauncher";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
 
-/// Data root. Order: LAUNCHER_HOME env var, `portable.txt` next to the exe, then %APPDATA%\RustLauncher.
+/// Data root. Order: LAUNCHER_HOME env var, `portable.txt` next to the exe, then %APPDATA%\TxLauncher.
 pub fn root() -> &'static Path {
     ROOT.get_or_init(|| {
         if let Some(p) = std::env::var_os("LAUNCHER_HOME") {
