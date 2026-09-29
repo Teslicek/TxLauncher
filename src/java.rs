@@ -38,7 +38,9 @@ fn probe_exe(launch_exe: &Path) -> PathBuf {
     launch_exe.to_path_buf()
 }
 
-pub fn no_window(cmd: &mut tokio::process::Command) {
+pub fn no_window(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -59,15 +61,11 @@ pub fn parse_major(version: &str) -> u32 {
     }
 }
 
-pub async fn probe(exe: &Path) -> Option<JavaInstall> {
-    let mut cmd = tokio::process::Command::new(probe_exe(exe));
+pub fn probe(exe: &Path) -> Option<JavaInstall> {
+    let mut cmd = std::process::Command::new(probe_exe(exe));
     cmd.args(["-XshowSettings:properties", "-version"]);
-    cmd.stdin(std::process::Stdio::null());
     no_window(&mut cmd);
-    let out = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
-        .await
-        .ok()?
-        .ok()?;
+    let out = crate::util::output_with_timeout(cmd, std::time::Duration::from_secs(10))?;
     let text = String::from_utf8_lossy(&out.stderr);
     let prop = |key: &str| {
         text.lines().find_map(|l| {
@@ -295,16 +293,16 @@ mod registry {
     }
 }
 
-pub async fn scan() -> Vec<JavaInstall> {
-    let exes = tokio::task::spawn_blocking(candidates)
-        .await
-        .unwrap_or_default();
+pub fn scan() -> Vec<JavaInstall> {
+    let exes = candidates();
     // Probe all candidates at once; each probe waits on its own `java -version` process.
-    let mut probes = tokio::task::JoinSet::new();
-    for exe in exes {
-        probes.spawn(async move { probe(&exe).await });
-    }
-    let mut list: Vec<JavaInstall> = probes.join_all().await.into_iter().flatten().collect();
+    let mut list: Vec<JavaInstall> = std::thread::scope(|s| {
+        let probes: Vec<_> = exes.iter().map(|exe| s.spawn(|| probe(exe))).collect();
+        probes
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .collect()
+    });
     list.sort_by(|a, b| b.major.cmp(&a.major).then(a.path.cmp(&b.path)));
     list
 }
@@ -385,11 +383,7 @@ pub fn component_for(major: u32) -> &'static str {
 }
 
 /// Returns the runtime's executable, downloading it first if it isn't installed.
-pub async fn ensure_runtime(
-    component: &str,
-    progress: &net::Progress,
-    verify: bool,
-) -> Result<PathBuf> {
+pub fn ensure_runtime(component: &str, progress: &net::Progress, verify: bool) -> Result<PathBuf> {
     let home = runtime_home(component);
     let exe = exe_in_home(&home);
     let marker = home.join(".complete");
@@ -398,13 +392,13 @@ pub async fn ensure_runtime(
     }
     progress.stage(format!("Downloading Java ({component})"));
     let index: RuntimeIndex =
-        net::get_json_cached(RUNTIMES_URL, &paths::cache().join("java-runtimes.json")).await?;
+        net::get_json_cached(RUNTIMES_URL, &paths::cache().join("java-runtimes.json"))?;
     let entry = index
         .get(platform_key())
         .and_then(|p| p.get(component))
         .and_then(|v| v.first())
         .with_context(|| format!("Mojang has no {component} runtime for {}", platform_key()))?;
-    let manifest: RuntimeManifest = net::get_json(&entry.manifest.url).await?;
+    let manifest: RuntimeManifest = net::get_json(&entry.manifest.url)?;
 
     let mut downloads = Vec::new();
     let mut executables = Vec::new();
@@ -443,7 +437,7 @@ pub async fn ensure_runtime(
             _ => {}
         }
     }
-    net::download_many(downloads, progress, verify).await?;
+    net::download_many(downloads, progress, verify)?;
     #[cfg(unix)]
     for p in executables {
         use std::os::unix::fs::PermissionsExt;

@@ -101,12 +101,9 @@ impl App {
         self.remote_icons
             .insert(url.to_string(), RemoteIcon::Loading);
         let url = url.to_string();
-        self.spawn(async move {
-            let icon = match modrinth::fetch_bytes(&url).await {
-                Ok(bytes) => tokio::task::spawn_blocking(move || Icon::decode(&bytes, REMOTE_ICON))
-                    .await
-                    .ok()
-                    .flatten(),
+        self.spawn(move || {
+            let icon = match modrinth::fetch_bytes(&url) {
+                Ok(bytes) => Icon::decode(&bytes, REMOTE_ICON),
                 Err(_) => None,
             };
             Msg::RemoteIcon { url, icon }
@@ -165,9 +162,8 @@ impl App {
         }
         d.versions = Some(result);
         if !deps.is_empty() {
-            self.spawn(async move {
+            self.spawn(move || {
                 let names = modrinth::projects(&deps)
-                    .await
                     .map(|l| l.into_iter().map(|p| (p.id, p.title)).collect())
                     .unwrap_or_default();
                 Msg::DepNames { project, names }
@@ -191,7 +187,7 @@ impl App {
             return;
         }
         self.browse.categories = Some(Ok(Vec::new()));
-        self.spawn(async { Msg::Categories(modrinth::categories().await.map_err(err_str)) });
+        self.spawn(|| Msg::Categories(modrinth::categories().map_err(err_str)));
     }
 }
 
@@ -217,13 +213,10 @@ fn start_search(app: &mut App, inst: &Instance, offset: u32) {
         inst.cfg.game_version.clone(),
         super::edit::loader_name(inst),
     );
-    app.spawn(async move {
-        Msg::Search {
-            generation,
-            result: modrinth::search(&query, &game, loader, sort, category.as_deref(), offset)
-                .await
-                .map_err(err_str),
-        }
+    app.spawn(move || Msg::Search {
+        generation,
+        result: modrinth::search(&query, &game, loader, sort, category.as_deref(), offset)
+            .map_err(err_str),
     });
 }
 
@@ -248,10 +241,8 @@ fn select(app: &mut App, inst: &Instance, hit: &Hit) {
         inst.cfg.game_version.clone(),
         super::edit::loader_name(inst),
     );
-    app.spawn(async move {
-        let result = modrinth::project_versions(&project, &game, loader)
-            .await
-            .map_err(err_str);
+    app.spawn(move || {
+        let result = modrinth::project_versions(&project, &game, loader).map_err(err_str);
         Msg::Versions { project, result }
     });
 }
@@ -825,18 +816,15 @@ fn install_queue(app: &mut App, inst: &Instance) {
         super::edit::loader_name(inst),
     );
     let listed = app.mods.get(&inst.id).cloned().unwrap_or_default();
-    app.spawn(async move {
-        let result = async {
-            let hashed =
-                tokio::task::spawn_blocking(move || crate::mods::with_hashes(&listed)).await?;
+    app.spawn(move || {
+        let result = (|| {
+            let hashed = crate::mods::with_hashes(&listed);
             let known: Vec<String> = hashed
                 .iter()
                 .map(|m| m.sha1.clone())
                 .filter(|h| !h.is_empty())
                 .collect();
-            let by_hash = modrinth::versions_for_hashes(&known)
-                .await
-                .unwrap_or_default();
+            let by_hash = modrinth::versions_for_hashes(&known).unwrap_or_default();
             // Project ids of what's already installed, so dependencies aren't downloaded twice.
             let mut installed: HashSet<String> =
                 by_hash.values().map(|v| v.project_id.clone()).collect();
@@ -854,15 +842,14 @@ fn install_queue(app: &mut App, inst: &Instance) {
                 }
             }
             std::fs::create_dir_all(&dir)?;
-            let done = modrinth::install(&wanted, &game, loader, &dir, &mut installed).await?;
+            let done = modrinth::install(&wanted, &game, loader, &dir, &mut installed)?;
             for old in replaced {
                 if !done.contains(&old.file_name) {
                     let _ = std::fs::remove_file(&old.path);
                 }
             }
             anyhow::Ok(done)
-        }
-        .await;
+        })();
         Msg::ModsInstalled {
             inst: id,
             result: result.map_err(err_str),

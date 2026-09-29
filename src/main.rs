@@ -3,6 +3,7 @@
 mod accounts;
 mod config;
 mod fabric;
+mod hash;
 mod icon_art;
 mod instance;
 mod java;
@@ -18,18 +19,11 @@ mod sysdialog;
 mod ui;
 mod util;
 mod validate;
+mod zipread;
 
 use anyhow::{Context, Result};
 
 fn main() {
-    // Two async workers are plenty: network, disk and hashing run on the blocking pool, which
-    // grows on demand and shrinks again after 10 s idle.
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(pos) = args.iter().position(|a| a == "--launch") {
         let name = args.get(pos + 1).cloned().unwrap_or_default();
@@ -38,7 +32,7 @@ fn main() {
             .position(|a| a == "--account")
             .and_then(|i| args.get(i + 1))
             .cloned();
-        if let Err(e) = runtime.block_on(launch_headless(&name, account.as_deref())) {
+        if let Err(e) = launch_headless(&name, account.as_deref()) {
             let e = net::describe(&e);
             eprintln!("{e}");
             sysdialog::error_box(
@@ -59,11 +53,10 @@ fn main() {
             .with_icon(std::sync::Arc::new(window_icon())),
         ..Default::default()
     };
-    let handle = runtime.handle().clone();
     if let Err(e) = eframe::run_native(
         paths::APP_NAME,
         options,
-        Box::new(move |cc| Ok(Box::new(ui::App::new(cc, handle)))),
+        Box::new(move |cc| Ok(Box::new(ui::App::new(cc)))),
     ) {
         eprintln!("{e}");
     }
@@ -87,7 +80,7 @@ fn window_icon() -> eframe::egui::IconData {
 }
 
 /// `--launch <instance> [--account <name>]`: prepare and start the game without opening the window.
-async fn launch_headless(name: &str, account_name: Option<&str>) -> Result<()> {
+fn launch_headless(name: &str, account_name: Option<&str>) -> Result<()> {
     let inst = instance::Instance::find(name).with_context(|| {
         format!("No instance named \"{name}\". Check the name in the launcher.")
     })?;
@@ -108,7 +101,7 @@ async fn launch_headless(name: &str, account_name: Option<&str>) -> Result<()> {
             .context("No account. Add one in the launcher's Accounts settings first.")?,
     };
     if account.needs_refresh() {
-        account = accounts::refresh(&cfg.msa_client_id, &account).await?;
+        account = accounts::refresh(&cfg.msa_client_id, &account)?;
         let selected = store.selected.clone();
         store.upsert(account.clone());
         store.selected = selected;
@@ -116,13 +109,13 @@ async fn launch_headless(name: &str, account_name: Option<&str>) -> Result<()> {
     }
     let progress = net::Progress::default();
     let log = launch::LogBuffer::default();
-    let prepared = launch::prepare(&inst, &account, &cfg, &progress, &log, false).await?;
+    let prepared = launch::prepare(&inst, &account, &cfg, &progress, &log, false)?;
     let log_path = inst.launch_log(&account.name);
     let mut child = launch::spawn_detached(prepared, &log_path)?;
     // Stay around briefly so an immediate failure (bad JVM argument, wrong Java) is reported
     // instead of the shortcut silently doing nothing.
     for _ in 0..40 {
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        std::thread::sleep(std::time::Duration::from_millis(250));
         if let Some(status) = child.try_wait()? {
             if status.success() {
                 return Ok(());

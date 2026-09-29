@@ -356,12 +356,11 @@ impl AssetObject {
     }
 }
 
-pub async fn manifest() -> Result<VersionManifest> {
+pub fn manifest() -> Result<VersionManifest> {
     net::get_json_cached(
         MANIFEST_URL,
         &paths::cache().join("version_manifest_v2.json"),
     )
-    .await
 }
 
 pub fn version_json_path(id: &str) -> PathBuf {
@@ -369,7 +368,7 @@ pub fn version_json_path(id: &str) -> PathBuf {
 }
 
 /// Vanilla version JSON. A copy on disk is used as-is, so repeat launches skip the network.
-pub async fn vanilla_version(id: &str, refresh: bool) -> Result<VersionJson> {
+pub fn vanilla_version(id: &str, refresh: bool) -> Result<VersionJson> {
     let path = version_json_path(id);
     if !refresh
         && path.exists()
@@ -377,7 +376,7 @@ pub async fn vanilla_version(id: &str, refresh: bool) -> Result<VersionJson> {
     {
         return Ok(v);
     }
-    let manifest = manifest().await?;
+    let manifest = manifest()?;
     let entry = manifest
         .versions
         .iter()
@@ -385,7 +384,7 @@ pub async fn vanilla_version(id: &str, refresh: bool) -> Result<VersionJson> {
         .with_context(|| format!("Minecraft version {id} not found in the manifest"))?;
     let dl = net::Dl::new(&entry.url, path.clone(), entry.sha1.clone(), None);
     let _ = std::fs::remove_file(&path);
-    net::download_one(&dl).await?;
+    net::download_one(&dl)?;
     util::read_json(&path)
 }
 

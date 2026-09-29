@@ -7,15 +7,12 @@ edition = "2024"
 anyhow = "1.0.104"
 eframe = { version = "0.35.0", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
-# Already built for eframe; enabled here only for the WebP/GIF icons Modrinth serves.
-image = { version = "0.25", default-features = false, features = ["png", "webp", "gif"] }
-md-5 = "0.11.0"
+# Modrinth serves project icons as PNG, WebP or GIF.
+gif = { version = "0.14", default-features = false, features = ["std"] }
+image-webp = "0.2"
 png = "0.18"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
-sha1 = "0.11.0"
-tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "fs", "process", "io-util", "sync", "time"] }
-zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [profile.release]
 opt-level = 3

@@ -259,11 +259,10 @@ fn java_page(app: &mut App, ui: &mut egui::Ui) {
     }
     if let Some(component) = download {
         app.java_installing = true;
-        app.spawn(async move {
+        app.spawn(move || {
             let progress = net::Progress::default();
             Msg::JavaInstalled(
                 java::ensure_runtime(component, &progress, false)
-                    .await
                     .with_context(|| format!("Couldn't download Java ({component})"))
                     .map(|_| ())
                     .map_err(err_str),
@@ -406,12 +405,8 @@ fn accounts_page(app: &mut App, ui: &mut egui::Ui) {
             } else {
                 app.login = LoginState::Requesting;
                 let client_id = app.cfg.msa_client_id.clone();
-                app.spawn(async move {
-                    Msg::DeviceCode(
-                        accounts::start_device_login(&client_id)
-                            .await
-                            .map_err(err_str),
-                    )
+                app.spawn(move || {
+                    Msg::DeviceCode(accounts::start_device_login(&client_id).map_err(err_str))
                 });
             }
         }

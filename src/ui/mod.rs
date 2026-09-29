@@ -10,7 +10,6 @@ mod theme;
 
 use eframe::egui::{self, Color32, RichText};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::future::Future;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -137,7 +136,6 @@ pub struct Toast {
 }
 
 pub struct App {
-    rt: tokio::runtime::Handle,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     ctx: egui::Context,
@@ -192,7 +190,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, rt: tokio::runtime::Handle) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply(&cc.egui_ctx);
         let (tx, rx) = channel();
         let (instances, mut warnings) = Instance::load_all_checked();
@@ -201,7 +199,6 @@ impl App {
         warnings.extend(cfg_warning);
         warnings.extend(accounts_warning);
         let mut app = Self {
-            rt,
             tx,
             rx,
             ctx: cc.egui_ctx.clone(),
@@ -245,14 +242,21 @@ impl App {
         app
     }
 
-    /// Runs `fut` on the tokio runtime and delivers its message to the UI thread.
-    pub fn spawn(&self, fut: impl Future<Output = Msg> + Send + 'static) {
+    /// Runs `job` on its own thread and delivers its message to the UI thread. Jobs are network
+    /// requests, disk work and child processes, so a plain thread per job is the whole scheduler;
+    /// the thread ends with the job.
+    pub fn spawn(&self, job: impl FnOnce() -> Msg + Send + 'static) {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
-        self.rt.spawn(async move {
-            let _ = tx.send(fut.await);
-            ctx.request_repaint();
-        });
+        let started = std::thread::Builder::new()
+            .name("job".into())
+            .spawn(move || {
+                let _ = tx.send(job());
+                ctx.request_repaint();
+            });
+        if let Err(e) = started {
+            eprintln!("could not start a thread: {e}");
+        }
     }
 
     pub fn toast(&mut self, text: impl Into<String>, error: bool) {
@@ -271,7 +275,7 @@ impl App {
         }
         self.manifest_pending = true;
         self.manifest_error = None;
-        self.spawn(async { Msg::Manifest(crate::mojang::manifest().await.map_err(err_str)) });
+        self.spawn(|| Msg::Manifest(crate::mojang::manifest().map_err(err_str)));
     }
 
     pub fn ensure_manifest(&mut self) {
@@ -285,8 +289,8 @@ impl App {
             return;
         }
         let game = game.to_string();
-        self.spawn(async move {
-            let result = crate::fabric::loader_versions(&game).await.map_err(err_str);
+        self.spawn(move || {
+            let result = crate::fabric::loader_versions(&game).map_err(err_str);
             Msg::FabricLoaders { game, result }
         });
     }
@@ -297,14 +301,14 @@ impl App {
         }
         self.java_scanning = true;
         self.java_scanned = true;
-        self.spawn(async { Msg::JavaScan(crate::java::scan().await) });
+        self.spawn(|| Msg::JavaScan(crate::java::scan()));
     }
 
     /// Tests a Java picked with Browse before saving it to the instance.
     pub fn check_java(&mut self, inst: &str, path: std::path::PathBuf) {
         let inst = inst.to_string();
-        self.spawn(async move {
-            let result = crate::java::probe(&path).await;
+        self.spawn(move || {
+            let result = crate::java::probe(&path);
             Msg::JavaChecked { inst, path, result }
         });
     }
@@ -404,8 +408,8 @@ impl App {
         }
         self.heads.insert(key.to_string(), None);
         let uuid = key.to_string();
-        self.spawn(async move {
-            let icon = crate::skin::head(&uuid).await;
+        self.spawn(move || {
+            let icon = crate::skin::head(&uuid);
             Msg::Head { uuid, icon }
         });
         None
@@ -435,16 +439,15 @@ impl App {
         self.skin_uploading = Some(uuid.to_string());
         let (client_id, tx) = (self.cfg.msa_client_id.clone(), self.tx.clone());
         let uuid = uuid.to_string();
-        self.spawn(async move {
-            let result = async {
+        self.spawn(move || {
+            let result = (|| {
                 let mut account = account;
                 if account.needs_refresh() {
-                    account = accounts::refresh(&client_id, &account).await?;
+                    account = accounts::refresh(&client_id, &account)?;
                     let _ = tx.send(Msg::AccountRefreshed(account.clone()));
                 }
-                crate::skin::upload(account.access_token(), &account.uuid, png, slim).await
-            }
-            .await;
+                crate::skin::upload(account.access_token(), &account.uuid, png, slim)
+            })();
             Msg::SkinUploaded {
                 uuid,
                 result: result.map_err(err_str),
@@ -465,10 +468,8 @@ impl App {
         }
         let dir = inst.mods_dir();
         let id = inst.id.clone();
-        self.spawn(async move {
-            let mods = tokio::task::spawn_blocking(move || crate::mods::list(&dir))
-                .await
-                .unwrap_or_default();
+        self.spawn(move || {
+            let mods = crate::mods::list(&dir);
             Msg::ModList { inst: id, mods }
         });
     }
@@ -535,12 +536,12 @@ impl App {
         let cfg = self.cfg.clone();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
-        self.spawn(async move {
-            let result = async {
+        self.spawn(move || {
+            let result = (|| {
                 let mut account = account;
                 if account.needs_refresh() {
                     progress.stage("Refreshing login");
-                    account = accounts::refresh(&cfg.msa_client_id, &account).await?;
+                    account = accounts::refresh(&cfg.msa_client_id, &account)?;
                     let _ = tx.send(Msg::AccountRefreshed(account.clone()));
                 }
                 log.launcher(format!(
@@ -550,16 +551,13 @@ impl App {
                     inst.cfg.loader.label(),
                     account.name
                 ));
-                let prepared =
-                    launch::prepare(&inst, &account, &cfg, &progress, &log, verify).await?;
+                let prepared = launch::prepare(&inst, &account, &cfg, &progress, &log, verify)?;
                 progress.stage("Running");
                 launch::run(prepared, log.clone(), move |pid| {
                     let _ = tx.send(Msg::Started { run, pid });
                     ctx.request_repaint();
                 })
-                .await
-            }
-            .await;
+            })();
             if let Err(e) = &result {
                 log.push(
                     format!("Launch failed: {}", crate::net::describe(e)),
@@ -647,10 +645,9 @@ impl App {
                 crate::util::open_url(&code.verification_uri);
                 let client_id = self.cfg.msa_client_id.clone();
                 let c = code.clone();
-                self.spawn(async move {
+                self.spawn(move || {
                     Msg::Login(
                         accounts::finish_device_login(&client_id, &c)
-                            .await
                             .map_err(err_str),
                     )
                 });

@@ -1,9 +1,8 @@
-//! HTTP on top of ureq (blocking, one shared connection pool). Calls run on tokio's blocking
-//! thread pool so the async callers and the UI never wait on a socket.
+//! HTTP on top of ureq (blocking, one shared connection pool). Everything here blocks; the UI
+//! calls it from job threads (`App::spawn`) so it never waits on a socket.
 
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
-use sha1::{Digest, Sha1};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -233,48 +232,43 @@ fn send_once(
 }
 
 /// Sends a request on the blocking pool. Non-2xx replies are returned, not treated as errors.
-pub async fn send(
+pub fn send(
     post: bool,
     url: impl Into<String>,
     bearer: Option<String>,
     body: Body,
 ) -> Result<Response> {
     let url = url.into();
-    tokio::task::spawn_blocking(move || send_blocking(post, &url, bearer.as_deref(), body)).await?
+    send_blocking(post, &url, bearer.as_deref(), body)
 }
 
-pub async fn get_json<T: DeserializeOwned>(url: &str) -> Result<T> {
-    send(false, url, None, Body::Empty)
-        .await?
+pub fn get_json<T: DeserializeOwned>(url: &str) -> Result<T> {
+    send(false, url, None, Body::Empty)?
         .error_for_status()?
         .json()
 }
 
-pub async fn post_json<T: DeserializeOwned>(url: &str, value: serde_json::Value) -> Result<T> {
-    send(true, url, None, Body::Json(value))
-        .await?
+pub fn post_json<T: DeserializeOwned>(url: &str, value: serde_json::Value) -> Result<T> {
+    send(true, url, None, Body::Json(value))?
         .error_for_status()?
         .json()
 }
 
 /// Fetch JSON, saving it to `cache`. Falls back to the cached copy when offline.
-pub async fn get_json_cached<T: DeserializeOwned>(url: &str, cache: &Path) -> Result<T> {
-    let fetched = async {
-        let resp = send(false, url, None, Body::Empty)
-            .await?
-            .error_for_status()?;
+pub fn get_json_cached<T: DeserializeOwned>(url: &str, cache: &Path) -> Result<T> {
+    let fetched = (|| {
+        let resp = send(false, url, None, Body::Empty)?.error_for_status()?;
         let value: T = resp.json()?;
         if let Some(p) = cache.parent() {
-            let _ = tokio::fs::create_dir_all(p).await;
+            let _ = std::fs::create_dir_all(p);
         }
-        let _ = tokio::fs::write(cache, &resp.body).await;
+        let _ = std::fs::write(cache, &resp.body);
         anyhow::Ok(value)
-    }
-    .await;
+    })();
     match fetched {
         Ok(v) => Ok(v),
         Err(e) => {
-            let bytes = tokio::fs::read(cache).await.map_err(|_| e)?;
+            let bytes = std::fs::read(cache).map_err(|_| e)?;
             Ok(serde_json::from_slice(&bytes)?)
         }
     }
@@ -398,45 +392,38 @@ impl Dl {
     }
 }
 
-pub async fn download_many(list: Vec<Dl>, progress: &Progress, verify: bool) -> Result<()> {
-    // Deduping and the existence check touch the disk once per file, so they run off the
-    // async threads too.
-    let needed = tokio::task::spawn_blocking(move || {
-        let mut list = list;
-        list.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        list.dedup_by(|a, b| a.path == b.path);
-        list.retain(|d| d.needed(verify));
-        list
-    })
-    .await?;
+pub fn download_many(list: Vec<Dl>, progress: &Progress, verify: bool) -> Result<()> {
+    let mut needed = list;
+    needed.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    needed.dedup_by(|a, b| a.path == b.path);
+    needed.retain(|d| d.needed(verify));
     progress.done.store(0, Ordering::Relaxed);
     progress.total.store(needed.len() as u64, Ordering::Relaxed);
     if needed.is_empty() {
         return Ok(());
     }
 
-    // A fixed pool of blocking workers pulling from one queue.
+    // A fixed set of worker threads pulling from one queue.
     let workers = needed.len().min(PARALLEL_DOWNLOADS);
-    let queue = Arc::new(Mutex::new(needed));
-    let failures = Arc::new(Mutex::new(Vec::new()));
-    let mut pool = tokio::task::JoinSet::new();
-    for _ in 0..workers {
-        let (queue, failures, done) = (queue.clone(), failures.clone(), progress.done.clone());
-        pool.spawn_blocking(move || {
-            loop {
-                let Some(d) = queue.lock().unwrap().pop() else {
-                    break;
-                };
-                let result = download_blocking(&d);
-                done.fetch_add(1, Ordering::Relaxed);
-                if let Err(e) = result {
-                    failures.lock().unwrap().push(describe(&e));
+    let queue = Mutex::new(needed);
+    let failures = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let Some(d) = queue.lock().unwrap().pop() else {
+                        break;
+                    };
+                    let result = download_blocking(&d);
+                    progress.done.fetch_add(1, Ordering::Relaxed);
+                    if let Err(e) = result {
+                        failures.lock().unwrap().push(describe(&e));
+                    }
                 }
-            }
-        });
-    }
-    while pool.join_next().await.is_some() {}
-    let errors = std::mem::take(&mut *failures.lock().unwrap());
+            });
+        }
+    });
+    let errors = failures.into_inner().unwrap();
     if !errors.is_empty() {
         let shown: Vec<&str> = errors.iter().take(5).map(String::as_str).collect();
         bail!(
@@ -449,9 +436,8 @@ pub async fn download_many(list: Vec<Dl>, progress: &Progress, verify: bool) -> 
     Ok(())
 }
 
-pub async fn download_one(d: &Dl) -> Result<()> {
-    let d = d.clone();
-    tokio::task::spawn_blocking(move || download_blocking(&d)).await?
+pub fn download_one(d: &Dl) -> Result<()> {
+    download_blocking(d)
 }
 
 fn download_blocking(d: &Dl) -> Result<()> {
@@ -506,7 +492,7 @@ fn try_download(d: &Dl) -> Result<()> {
         64 * 1024,
         std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?,
     );
-    let mut hasher = Sha1::new();
+    let mut hasher = crate::hash::Sha1::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = reader.read(&mut buf).map_err(|e| HttpError {
@@ -524,7 +510,7 @@ fn try_download(d: &Dl) -> Result<()> {
     drop(file);
 
     if let Some(expected) = &d.sha1 {
-        let got = crate::util::hex(&hasher.finalize());
+        let got = crate::util::hex(&hasher.finish());
         if !got.eq_ignore_ascii_case(expected) {
             let _ = std::fs::remove_file(&tmp);
             bail!(

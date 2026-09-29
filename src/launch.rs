@@ -3,10 +3,10 @@
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{HashMap, VecDeque};
 use std::io::Write as _;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::accounts::Account;
 use crate::config::Config;
@@ -115,18 +115,16 @@ pub struct Prepared {
     pub display: String,
 }
 
-pub async fn resolve_version(inst: &Instance, refresh: bool) -> Result<VersionJson> {
+pub fn resolve_version(inst: &Instance, refresh: bool) -> Result<VersionJson> {
     match &inst.cfg.loader {
-        Loader::Vanilla => mojang::vanilla_version(&inst.cfg.game_version, refresh).await,
-        Loader::Fabric { version } => {
-            fabric::version(&inst.cfg.game_version, version, refresh).await
-        }
+        Loader::Vanilla => mojang::vanilla_version(&inst.cfg.game_version, refresh),
+        Loader::Fabric { version } => fabric::version(&inst.cfg.game_version, version, refresh),
     }
 }
 
 /// Downloads everything the instance needs and builds the command line.
 /// `verify` re-hashes existing files and re-fetches version JSONs (the "Repair" button).
-pub async fn prepare(
+pub fn prepare(
     inst: &Instance,
     account: &Account,
     cfg: &Config,
@@ -153,7 +151,7 @@ pub async fn prepare(
     validate::server_address(&inst.cfg.join_server).map_err(|e| anyhow!("Join server: {e}"))?;
 
     progress.stage("Resolving version");
-    let version = resolve_version(inst, verify).await.with_context(|| {
+    let version = resolve_version(inst, verify).with_context(|| {
         format!(
             "Couldn't load Minecraft {} ({})",
             inst.cfg.game_version,
@@ -172,7 +170,7 @@ pub async fn prepare(
                     p.display()
                 );
             }
-            let info = java::probe(p).await.ok_or_else(|| {
+            let info = java::probe(p).ok_or_else(|| {
                 anyhow!("{} doesn't run as Java. Pick a java/javaw executable or set Java to Automatic.", p.display())
             })?;
             if info.major < required_java {
@@ -201,7 +199,6 @@ pub async fn prepare(
                     .to_string()
                 });
             java::ensure_runtime(&component, progress, verify)
-                .await
                 .with_context(|| format!("Couldn't get Java {required_java} ({component})"))?
         }
     };
@@ -253,7 +250,7 @@ pub async fn prepare(
     }
 
     progress.stage("Downloading libraries");
-    net::download_many(downloads, progress, verify).await?;
+    net::download_many(downloads, progress, verify)?;
 
     // Assets.
     let asset_ref = version
@@ -272,8 +269,7 @@ pub async fn prepare(
         )],
         progress,
         verify,
-    )
-    .await?;
+    )?;
     let index: AssetIndex = util::read_json(&index_path)?;
     let objects = paths::assets().join("objects");
     progress.stage("Downloading assets");
@@ -289,7 +285,7 @@ pub async fn prepare(
             )
         })
         .collect();
-    net::download_many(asset_dls, progress, verify).await?;
+    net::download_many(asset_dls, progress, verify)?;
 
     progress.stage("Preparing");
     let game_dir = inst.game_dir();
@@ -500,25 +496,27 @@ fn extract_natives(natives: &[(PathBuf, Vec<String>)], dir: &Path) -> Result<()>
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir)?;
     for (jar, exclude) in natives {
-        let mut zip = zip::ZipArchive::new(std::fs::File::open(jar)?)
-            .with_context(|| format!("opening {}", jar.display()))?;
-        for i in 0..zip.len() {
-            let mut entry = zip.by_index(i)?;
-            let name = entry.name().to_string();
+        let mut zip = crate::zipread::Zip::open(jar)?;
+        for i in 0..zip.entries.len() {
+            let entry = &zip.entries[i];
+            let name = &entry.name;
             if entry.is_dir()
                 || name.starts_with("META-INF")
                 || exclude.iter().any(|e| name.starts_with(e.as_str()))
             {
                 continue;
             }
-            let Some(rel) = entry.enclosed_name() else {
+            let Some(rel) = entry.safe_path() else {
                 continue;
             };
             let out = dir.join(rel);
             if let Some(p) = out.parent() {
                 std::fs::create_dir_all(p)?;
             }
-            std::io::copy(&mut entry, &mut std::fs::File::create(&out)?)?;
+            let mut file = std::io::BufWriter::new(std::fs::File::create(&out)?);
+            zip.extract(i, &mut file, 512 << 20)
+                .with_context(|| format!("extracting {}", jar.display()))?;
+            std::io::Write::flush(&mut file)?;
         }
     }
     Ok(())
@@ -553,28 +551,23 @@ fn plain_log_config(path: &Path) -> Option<PathBuf> {
 }
 
 /// Starts the game, streams its output into `log`, and resolves when it exits.
-pub async fn run(
-    prepared: Prepared,
-    log: Arc<LogBuffer>,
-    on_start: impl FnOnce(u32),
-) -> Result<Exit> {
+pub fn run(prepared: Prepared, log: Arc<LogBuffer>, on_start: impl FnOnce(u32)) -> Result<Exit> {
     log.launcher(format!(
         "Command: {} {}",
         prepared.java.display(),
         prepared.display
     ));
-    let mut cmd = tokio::process::Command::new(&prepared.java);
+    let mut cmd = std::process::Command::new(&prepared.java);
     cmd.args(&prepared.args)
         .current_dir(&prepared.game_dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(false);
+        .stderr(std::process::Stdio::piped());
     java::no_window(&mut cmd);
     let mut child = cmd
         .spawn()
         .with_context(|| format!("starting {}", prepared.java.display()))?;
-    on_start(child.id().unwrap_or(0));
+    on_start(child.id());
 
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
@@ -582,28 +575,27 @@ pub async fn run(
     let tail: Arc<Mutex<VecDeque<String>>> = Arc::default();
     let (tail1, tail2) = (tail.clone(), tail.clone());
     let l1 = log.clone();
-    let t1 = tokio::spawn(async move {
-        let mut lines = BufReader::new(out).lines();
+    let t1 = std::thread::spawn(move || {
         let mut prev = Level::Info;
-        while let Ok(Some(line)) = lines.next_line().await {
+        for line in lines_lossy(out) {
             prev = classify(&line, prev);
             push_tail(&tail1, &line);
             l1.push(line, prev);
         }
     });
     let l2 = log.clone();
-    let t2 = tokio::spawn(async move {
-        let mut lines = BufReader::new(err).lines();
+    let t2 = std::thread::spawn(move || {
         let mut prev = Level::Warn;
-        while let Ok(Some(line)) = lines.next_line().await {
+        for line in lines_lossy(err) {
             let lvl = classify(&line, prev);
             prev = if lvl == Level::Info { Level::Warn } else { lvl };
             push_tail(&tail2, &line);
             l2.push(line, prev);
         }
     });
-    let status = child.wait().await?;
-    let _ = tokio::join!(t1, t2);
+    let status = child.wait()?;
+    let _ = t1.join();
+    let _ = t2.join();
     let code = status.code().unwrap_or(-1);
     log.launcher(format!("Game exited with code {code}"));
     log.flush();
@@ -623,6 +615,23 @@ pub struct Exit {
     pub code: i32,
     /// Plain-language reason when the output shows why the game stopped.
     pub diagnosis: Option<String>,
+}
+
+/// Lines of a pipe until it closes. Invalid UTF-8 (a mod printing in the system code page)
+/// is replaced instead of ending the log.
+fn lines_lossy(pipe: impl std::io::Read) -> impl Iterator<Item = String> {
+    let mut reader = BufReader::new(pipe);
+    let mut buf = Vec::new();
+    std::iter::from_fn(move || {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf);
+                Some(line.trim_end_matches(['\n', '\r']).to_string())
+            }
+        }
+    })
 }
 
 fn push_tail(tail: &Mutex<VecDeque<String>>, line: &str) {

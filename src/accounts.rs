@@ -1,7 +1,6 @@
 //! Offline accounts and Microsoft login (device code flow -> Xbox Live -> XSTS -> Minecraft).
 
 use anyhow::{Context, Result, bail};
-use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::Duration;
@@ -59,7 +58,7 @@ impl Account {
 
 /// Same UUID vanilla servers derive in offline mode: nameUUIDFromBytes("OfflinePlayer:" + name).
 pub fn offline_uuid(name: &str) -> String {
-    let mut h: [u8; 16] = Md5::digest(format!("OfflinePlayer:{name}").as_bytes()).into();
+    let mut h = crate::hash::md5(format!("OfflinePlayer:{name}").as_bytes());
     h[6] = (h[6] & 0x0f) | 0x30;
     h[8] = (h[8] & 0x3f) | 0x80;
     util::hex(&h)
@@ -137,7 +136,7 @@ struct MsError {
     error_description: String,
 }
 
-pub async fn start_device_login(client_id: &str) -> Result<DeviceCode> {
+pub fn start_device_login(client_id: &str) -> Result<DeviceCode> {
     if client_id.trim().is_empty() {
         bail!("No Microsoft client ID set. Add one under Settings first.");
     }
@@ -149,8 +148,7 @@ pub async fn start_device_login(client_id: &str) -> Result<DeviceCode> {
             ("client_id", client_id.trim().to_string()),
             ("scope", SCOPE.to_string()),
         ]),
-    )
-    .await?;
+    )?;
     let body = resp.text();
     if !resp.is_success() {
         let err: Option<MsError> = serde_json::from_str(&body).ok();
@@ -174,11 +172,11 @@ pub async fn start_device_login(client_id: &str) -> Result<DeviceCode> {
 }
 
 /// Polls until the user finishes signing in, then runs the rest of the chain.
-pub async fn finish_device_login(client_id: &str, code: &DeviceCode) -> Result<Account> {
+pub fn finish_device_login(client_id: &str, code: &DeviceCode) -> Result<Account> {
     let mut interval = code.interval.max(1);
     let deadline = std::time::Instant::now() + Duration::from_secs(code.expires_in);
     let token = loop {
-        tokio::time::sleep(Duration::from_secs(interval)).await;
+        std::thread::sleep(Duration::from_secs(interval));
         if std::time::Instant::now() > deadline {
             bail!("The login code expired. Try again.");
         }
@@ -194,8 +192,7 @@ pub async fn finish_device_login(client_id: &str, code: &DeviceCode) -> Result<A
                 ("client_id", client_id.trim().to_string()),
                 ("device_code", code.device_code.clone()),
             ]),
-        )
-        .await?;
+        )?;
         let body = resp.text();
         if resp.is_success() {
             break serde_json::from_str::<MsToken>(&body)?;
@@ -209,10 +206,10 @@ pub async fn finish_device_login(client_id: &str, code: &DeviceCode) -> Result<A
             _ => bail!("{}: {}", err.error, err.error_description),
         }
     };
-    minecraft_login(token.access_token, token.refresh_token).await
+    minecraft_login(token.access_token, token.refresh_token)
 }
 
-pub async fn refresh(client_id: &str, account: &Account) -> Result<Account> {
+pub fn refresh(client_id: &str, account: &Account) -> Result<Account> {
     let AccountKind::Microsoft { refresh_token, .. } = &account.kind else {
         return Ok(account.clone());
     };
@@ -226,8 +223,7 @@ pub async fn refresh(client_id: &str, account: &Account) -> Result<Account> {
             ("refresh_token", refresh_token.clone()),
             ("scope", SCOPE.to_string()),
         ]),
-    )
-    .await?;
+    )?;
     if !resp.is_success() {
         let desc = serde_json::from_slice::<MsError>(&resp.body)
             .map(|e| e.error_description)
@@ -239,7 +235,7 @@ pub async fn refresh(client_id: &str, account: &Account) -> Result<Account> {
         );
     }
     let token: MsToken = resp.json()?;
-    minecraft_login(token.access_token, token.refresh_token).await
+    minecraft_login(token.access_token, token.refresh_token)
 }
 
 #[derive(Deserialize)]
@@ -272,7 +268,7 @@ struct McProfile {
     name: String,
 }
 
-async fn minecraft_login(ms_access: String, ms_refresh: String) -> Result<Account> {
+fn minecraft_login(ms_access: String, ms_refresh: String) -> Result<Account> {
     let xbl: XblResponse = net::post_json(
         "https://user.auth.xboxlive.com/user/authenticate",
         json!({
@@ -281,7 +277,6 @@ async fn minecraft_login(ms_access: String, ms_refresh: String) -> Result<Accoun
             "TokenType": "JWT"
         }),
     )
-    .await
     .context("Xbox Live authentication failed")?;
 
     let resp = net::send(
@@ -293,8 +288,7 @@ async fn minecraft_login(ms_access: String, ms_refresh: String) -> Result<Accoun
             "RelyingParty": "rp://api.minecraftservices.com/",
             "TokenType": "JWT"
         })),
-    )
-    .await?;
+    )?;
     if resp.status == 401 {
         let v: serde_json::Value = resp.json().unwrap_or_default();
         let msg = match v["XErr"].as_u64() {
@@ -322,7 +316,6 @@ async fn minecraft_login(ms_access: String, ms_refresh: String) -> Result<Accoun
         "https://api.minecraftservices.com/authentication/login_with_xbox",
         json!({"identityToken": format!("XBL3.0 x={uhs};{}", xsts.token)}),
     )
-    .await
     .context("Minecraft login failed. If this keeps happening, the client ID may not be approved for Minecraft.")?;
 
     let resp = net::send(
@@ -330,8 +323,7 @@ async fn minecraft_login(ms_access: String, ms_refresh: String) -> Result<Accoun
         "https://api.minecraftservices.com/minecraft/profile",
         Some(mc.access_token.clone()),
         Body::Empty,
-    )
-    .await?;
+    )?;
     if resp.status == 404 {
         bail!("This Microsoft account does not own Minecraft: Java Edition.");
     }

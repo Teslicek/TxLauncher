@@ -2,7 +2,6 @@
 
 use anyhow::Result;
 use serde::Deserialize;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::util;
@@ -33,16 +32,10 @@ pub struct Icon {
 impl Icon {
     /// Decodes PNG/WebP/GIF bytes and shrinks the image to at most `max` pixels per side.
     pub fn decode(bytes: &[u8], max: u32) -> Option<Icon> {
-        let img = image::load_from_memory(bytes).ok()?;
-        let img = if img.width() > max || img.height() > max {
-            img.resize(max, max, image::imageops::FilterType::Triangle)
-        } else {
-            img
-        };
-        let rgba = img.into_rgba8();
+        let img = crate::icon_art::fit(crate::icon_art::decode_any(bytes).ok()?, max);
         Some(Icon {
-            size: [rgba.width() as usize, rgba.height() as usize],
-            rgba: rgba.into_raw(),
+            size: [img.width as usize, img.height as usize],
+            rgba: img.pixels,
         })
     }
 }
@@ -110,28 +103,19 @@ fn parse_fabric_meta(s: &str) -> Option<FabricModJson> {
 
 /// fabric.mod.json and the icon it points to, both from one open of the jar.
 fn read_fabric_meta(path: &Path) -> Option<(FabricModJson, Option<Icon>)> {
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(path).ok()?).ok()?;
-    let meta = {
-        let mut entry = zip.by_name("fabric.mod.json").ok()?;
-        let mut s = String::new();
-        entry.read_to_string(&mut s).ok()?;
-        parse_fabric_meta(&s)?
-    };
+    let mut zip = crate::zipread::Zip::open(path).ok()?;
+    let meta = zip.read("fabric.mod.json", 1 << 20).ok()??;
+    let meta = parse_fabric_meta(&String::from_utf8_lossy(&meta))?;
+    // A mod icon is small; refuse anything absurd rather than decode it.
     let icon = meta.icon.as_ref().and_then(IconField::pick).and_then(|p| {
-        let mut entry = zip.by_name(p.trim_start_matches('/')).ok()?;
-        // A mod icon is small; refuse anything absurd rather than decode it.
-        if entry.size() > 4 << 20 {
-            return None;
-        }
-        let mut bytes = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut bytes).ok()?;
+        let bytes = zip.read(p.trim_start_matches('/'), 4 << 20).ok()??;
         Icon::decode(&bytes, ICON_SIZE)
     });
     Some((meta, icon))
 }
 
 /// Lists `.jar` and `.jar.disabled` files with the name/version from fabric.mod.json.
-/// Hashes are left empty (see `with_hashes`). Blocking; call from spawn_blocking.
+/// Hashes are left empty (see `with_hashes`). Blocking; call from a job thread.
 pub fn list(dir: &Path) -> Vec<ModEntry> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -228,7 +212,7 @@ static HASH_CACHE: std::sync::LazyLock<
 > = std::sync::LazyLock::new(Default::default);
 
 /// The entries with `sha1` filled in, needed for Modrinth lookups. Hashes in parallel and reuses
-/// earlier results for unchanged files. Blocking; call from spawn_blocking.
+/// earlier results for unchanged files. Blocking; call from a job thread.
 pub fn with_hashes(entries: &[ModEntry]) -> Vec<ModEntry> {
     let key = |p: &Path| -> Option<HashKey> {
         let meta = std::fs::metadata(p).ok()?;
@@ -295,10 +279,12 @@ mod tests {
 
     #[test]
     fn icon_is_scaled_down() {
-        let mut png = Vec::new();
-        image::RgbaImage::new(128, 64)
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
+        let png = crate::icon_art::png_bytes(&crate::icon_art::Rgba {
+            width: 128,
+            height: 64,
+            pixels: vec![0; 128 * 64 * 4],
+        })
+        .unwrap();
         let icon = Icon::decode(&png, 32).unwrap();
         assert_eq!(icon.size, [32, 16]);
         assert_eq!(icon.rgba.len(), 32 * 16 * 4);

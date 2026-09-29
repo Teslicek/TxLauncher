@@ -921,23 +921,20 @@ fn check_updates(app: &mut App, inst: &Instance, list: std::sync::Arc<Vec<crate:
         loader_name(inst),
     );
     let pinned = inst.cfg.pinned_mods.clone();
-    app.spawn(async move {
-        let result = async {
-            let list = tokio::task::spawn_blocking(move || {
-                let unpinned: Vec<_> = list
-                    .iter()
-                    .filter(|m| !pinned.contains(&m.pin_key()))
-                    .cloned()
-                    .collect();
-                crate::mods::with_hashes(&unpinned)
-            })
-            .await?;
+    app.spawn(move || {
+        let result = (|| {
+            let unpinned: Vec<_> = list
+                .iter()
+                .filter(|m| !pinned.contains(&m.pin_key()))
+                .cloned()
+                .collect();
+            let list = crate::mods::with_hashes(&unpinned);
             let hashes: Vec<String> = list
                 .iter()
                 .filter(|m| !m.sha1.is_empty())
                 .map(|m| m.sha1.clone())
                 .collect();
-            let latest = modrinth::latest_for_hashes(&hashes, &game, loader).await?;
+            let latest = modrinth::latest_for_hashes(&hashes, &game, loader)?;
             Ok(list
                 .into_iter()
                 .filter_map(|m| {
@@ -946,8 +943,7 @@ fn check_updates(app: &mut App, inst: &Instance, list: std::sync::Arc<Vec<crate:
                     (file.hashes.get("sha1") != Some(&m.sha1)).then(|| (m, v.clone()))
                 })
                 .collect())
-        }
-        .await;
+        })();
         Msg::Updates {
             inst: id,
             result: result.map_err(err_str),
@@ -961,14 +957,14 @@ fn apply_updates(app: &mut App, inst: &Instance) {
     };
     app.update_busy.insert(inst.id.clone());
     let (id, dir) = (inst.id.clone(), inst.mods_dir());
-    app.spawn(async move {
-        let result = async {
+    app.spawn(move || {
+        let result = (|| {
             let mut n = 0;
             for (m, v) in updates {
                 let Some(file) = v.primary_file() else {
                     continue;
                 };
-                modrinth::download_file(file, &dir).await?;
+                modrinth::download_file(file, &dir)?;
                 if dir.join(&file.filename) != m.path {
                     let _ = std::fs::remove_file(&m.path);
                     if !m.enabled {
@@ -982,8 +978,7 @@ fn apply_updates(app: &mut App, inst: &Instance) {
                 n += 1;
             }
             anyhow::Ok(n)
-        }
-        .await;
+        })();
         Msg::UpdatesApplied {
             inst: id,
             result: result.map_err(err_str),

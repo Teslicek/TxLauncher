@@ -22,19 +22,21 @@ fn cache_file(uuid: &str) -> PathBuf {
 
 /// The face plus the hat layer from a skin PNG, as 8x8 RGBA.
 pub fn head_from_skin(png: &[u8]) -> Option<Icon> {
-    let skin = image::load_from_memory_with_format(png, image::ImageFormat::Png)
-        .ok()?
-        .into_rgba8();
-    if skin.width() < 64 || skin.height() < 32 || skin.width() % 64 != 0 {
+    let skin = crate::icon_art::decode_png(png).ok()?;
+    if skin.width < 64 || skin.height < 32 || skin.width % 64 != 0 {
         return None;
     }
     // HD skins are 128x128 etc.; everything scales with the width.
-    let s = skin.width() / 64;
+    let s = skin.width / 64;
+    let get_pixel = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * skin.width + x) * 4) as usize;
+        skin.pixels[i..i + 4].try_into().unwrap()
+    };
     let mut out = Vec::with_capacity(8 * 8 * 4);
     for y in 0..8 {
         for x in 0..8 {
-            let face = skin.get_pixel((8 + x) * s, (8 + y) * s).0;
-            let hat = skin.get_pixel((40 + x) * s, (8 + y) * s).0;
+            let face = get_pixel((8 + x) * s, (8 + y) * s);
+            let hat = get_pixel((40 + x) * s, (8 + y) * s);
             // The hat layer covers the face where it isn't transparent.
             let a = hat[3] as u32;
             let px: [u8; 4] = std::array::from_fn(|i| {
@@ -108,14 +110,13 @@ struct Texture {
 }
 
 /// Skin URL from Mojang's public session server; None when the player has no custom skin.
-async fn skin_url(uuid: &str) -> Result<Option<String>> {
+fn skin_url(uuid: &str) -> Result<Option<String>> {
     let resp = net::send(
         false,
         format!("https://sessionserver.mojang.com/session/minecraft/profile/{uuid}"),
         None,
         Body::Empty,
-    )
-    .await?;
+    )?;
     // 204/404: no such profile.
     if resp.status == 204 || resp.status == 404 {
         return Ok(None);
@@ -131,33 +132,32 @@ async fn skin_url(uuid: &str) -> Result<Option<String>> {
         .map(|s| s.url.replace("http://", "https://")))
 }
 
-async fn download_skin(url: &str, uuid: &str) -> Result<Vec<u8>> {
-    let bytes = net::send(false, url, None, Body::Empty)
-        .await?
+fn download_skin(url: &str, uuid: &str) -> Result<Vec<u8>> {
+    let bytes = net::send(false, url, None, Body::Empty)?
         .error_for_status()?
         .body;
     let file = cache_file(uuid);
     if let Some(dir) = file.parent() {
-        let _ = tokio::fs::create_dir_all(dir).await;
+        let _ = std::fs::create_dir_all(dir);
     }
-    let _ = tokio::fs::write(&file, &bytes).await;
+    let _ = std::fs::write(&file, &bytes);
     Ok(bytes)
 }
 
 /// The account's head. Uses the cached skin while it's fresh (or when offline), otherwise asks
 /// Mojang. Falls back to Steve.
-pub async fn head(uuid: &str) -> Icon {
+pub fn head(uuid: &str) -> Icon {
     let file = cache_file(uuid);
-    let cached = tokio::fs::read(&file).await.ok();
+    let cached = std::fs::read(&file).ok();
     let fresh = std::fs::metadata(&file)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.elapsed().ok())
         .is_some_and(|age| age < MAX_AGE);
     if !fresh {
-        match skin_url(uuid).await {
+        match skin_url(uuid) {
             Ok(Some(url)) => {
-                if let Ok(bytes) = download_skin(&url, uuid).await
+                if let Ok(bytes) = download_skin(&url, uuid)
                     && let Some(h) = head_from_skin(&bytes)
                 {
                     return h;
@@ -165,7 +165,7 @@ pub async fn head(uuid: &str) -> Icon {
             }
             // Default skin now: forget the old one.
             Ok(None) => {
-                let _ = tokio::fs::remove_file(&file).await;
+                let _ = std::fs::remove_file(&file);
                 return default_head();
             }
             Err(_) => {}
@@ -189,13 +189,13 @@ pub fn check_skin_file(path: &std::path::Path) -> Result<Vec<u8>> {
         );
     }
     let bytes = std::fs::read(path)?;
-    let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+    let img = crate::icon_art::decode_png(&bytes)
         .map_err(|_| anyhow::anyhow!("That file is not a PNG image."))?;
-    if !(img.width() == 64 && (img.height() == 64 || img.height() == 32)) {
+    if !(img.width == 64 && (img.height == 64 || img.height == 32)) {
         bail!(
             "A skin must be 64x64 or 64x32 pixels; this image is {}x{}.",
-            img.width(),
-            img.height()
+            img.width,
+            img.height
         );
     }
     Ok(bytes)
@@ -214,7 +214,7 @@ struct McSkin {
 }
 
 /// Uploads a skin for a Microsoft account and returns the new head.
-pub async fn upload(token: &str, uuid: &str, png: Vec<u8>, slim: bool) -> Result<Icon> {
+pub fn upload(token: &str, uuid: &str, png: Vec<u8>, slim: bool) -> Result<Icon> {
     let boundary = format!("----txlauncher{}", crate::util::unix_millis());
     let mut body = Vec::with_capacity(png.len() + 512);
     let variant = if slim { "slim" } else { "classic" };
@@ -236,8 +236,7 @@ pub async fn upload(token: &str, uuid: &str, png: Vec<u8>, slim: bool) -> Result
             content_type: format!("multipart/form-data; boundary={boundary}"),
             bytes: body,
         },
-    )
-    .await?;
+    )?;
     match resp.status {
         401 => bail!("Minecraft rejected the login. Remove the account and add it again."),
         400 => bail!("Minecraft rejected the skin: {}", resp.text().trim()),
@@ -248,9 +247,9 @@ pub async fn upload(token: &str, uuid: &str, png: Vec<u8>, slim: bool) -> Result
     // Save the uploaded file as the cached skin; the reply's URL is only a fallback check.
     let file = cache_file(uuid);
     if let Some(dir) = file.parent() {
-        let _ = tokio::fs::create_dir_all(dir).await;
+        let _ = std::fs::create_dir_all(dir);
     }
-    let _ = tokio::fs::write(&file, &png).await;
+    let _ = std::fs::write(&file, &png);
     if !profile
         .skins
         .iter()
@@ -297,30 +296,41 @@ mod tests {
         assert!(base64_decode("a$b").is_none());
     }
 
-    fn png(img: &image::RgbaImage) -> Vec<u8> {
-        let mut out = Vec::new();
-        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
-            .unwrap();
-        out
+    struct Img(crate::icon_art::Rgba);
+    impl Img {
+        fn new(w: u32, h: u32) -> Img {
+            Img(crate::icon_art::Rgba {
+                width: w,
+                height: h,
+                pixels: vec![0; (w * h * 4) as usize],
+            })
+        }
+        fn put_pixel(&mut self, x: u32, y: u32, p: [u8; 4]) {
+            let i = ((y * self.0.width + x) * 4) as usize;
+            self.0.pixels[i..i + 4].copy_from_slice(&p);
+        }
+    }
+    fn png(img: &Img) -> Vec<u8> {
+        crate::icon_art::png_bytes(&img.0).unwrap()
     }
 
     #[test]
     fn head_uses_face_and_hat() {
-        let mut img = image::RgbaImage::new(64, 64);
+        let mut img = Img::new(64, 64);
         for y in 8..16 {
             for x in 8..16 {
-                img.put_pixel(x, y, image::Rgba([10, 20, 30, 255]));
+                img.put_pixel(x, y, [10, 20, 30, 255]);
             }
         }
         // Opaque hat pixel at the face's top-left, transparent elsewhere.
-        img.put_pixel(40, 8, image::Rgba([200, 100, 0, 255]));
+        img.put_pixel(40, 8, [200, 100, 0, 255]);
         let head = head_from_skin(&png(&img)).unwrap();
         assert_eq!(head.size, [8, 8]);
         assert_eq!(&head.rgba[0..4], &[200, 100, 0, 255]);
         assert_eq!(&head.rgba[4..8], &[10, 20, 30, 255]);
         // Legacy 64x32 skins work too; tiny images don't.
-        assert!(head_from_skin(&png(&image::RgbaImage::new(64, 32))).is_some());
-        assert!(head_from_skin(&png(&image::RgbaImage::new(16, 16))).is_none());
+        assert!(head_from_skin(&png(&Img::new(64, 32))).is_some());
+        assert!(head_from_skin(&png(&Img::new(16, 16))).is_none());
         assert_eq!(default_head().rgba.len(), 256);
     }
 
@@ -329,10 +339,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tx-skin-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let good = dir.join("good.png");
-        std::fs::write(&good, png(&image::RgbaImage::new(64, 64))).unwrap();
+        std::fs::write(&good, png(&Img::new(64, 64))).unwrap();
         assert!(check_skin_file(&good).is_ok());
         let wrong = dir.join("wrong.png");
-        std::fs::write(&wrong, png(&image::RgbaImage::new(32, 32))).unwrap();
+        std::fs::write(&wrong, png(&Img::new(32, 32))).unwrap();
         assert!(format!("{:#}", check_skin_file(&wrong).unwrap_err()).contains("64x64"));
         let text = dir.join("text.png");
         std::fs::write(&text, b"hello").unwrap();

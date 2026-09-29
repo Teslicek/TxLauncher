@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
 use serde::{Serialize, de::DeserializeOwned};
-use sha1::{Digest, Sha1};
 use std::io::Read;
 use std::path::Path;
 
@@ -20,7 +19,7 @@ pub fn classpath_separator() -> &'static str {
 
 pub fn sha1_file(path: &Path) -> Result<String> {
     let mut f = std::fs::File::open(path)?;
-    let mut h = Sha1::new();
+    let mut h = crate::hash::Sha1::new();
     let mut buf = vec![0u8; 256 * 1024];
     loop {
         let n = f.read(&mut buf)?;
@@ -29,7 +28,7 @@ pub fn sha1_file(path: &Path) -> Result<String> {
         }
         h.update(&buf[..n]);
     }
-    Ok(hex(&h.finalize()))
+    Ok(hex(&h.finish()))
 }
 
 /// `group:artifact:version[:classifier][@ext]` -> `group/path/artifact/version/artifact-version[-classifier].ext`
@@ -239,6 +238,54 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
             }
         }
     }
+}
+
+/// Runs `cmd` with its output captured, killing it after `timeout`. None if it couldn't start
+/// or didn't finish in time.
+pub fn output_with_timeout(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    // Read both pipes on their own threads so a chatty process can't block on a full pipe.
+    let mut out = child.stdout.take()?;
+    let mut err = child.stderr.take()?;
+    let t_out = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = out.read_to_end(&mut v);
+        v
+    });
+    let t_err = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = err.read_to_end(&mut v);
+        v
+    });
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < timeout => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    Some(std::process::Output {
+        status,
+        stdout: t_out.join().unwrap_or_default(),
+        stderr: t_err.join().unwrap_or_default(),
+    })
 }
 
 #[cfg(test)]

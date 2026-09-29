@@ -151,7 +151,7 @@ fn encode(s: &str) -> String {
     out
 }
 
-pub async fn search(
+pub fn search(
     query: &str,
     game_version: &str,
     loader: &str,
@@ -174,12 +174,12 @@ pub async fn search(
         encode(&serde_json::Value::from(facets).to_string()),
         sort.index()
     );
-    net::get_json(&url).await
+    net::get_json(&url)
 }
 
 /// Mod categories (not loaders or resolutions), sorted by name.
-pub async fn categories() -> Result<Vec<String>> {
-    let all: Vec<Category> = net::get_json(&format!("{}/tag/category", api())).await?;
+pub fn categories() -> Result<Vec<String>> {
+    let all: Vec<Category> = net::get_json(&format!("{}/tag/category", api()))?;
     let mut names: Vec<String> = all
         .into_iter()
         .filter(|c| c.project_type == "mod" && c.header == "categories")
@@ -191,7 +191,7 @@ pub async fn categories() -> Result<Vec<String>> {
 }
 
 /// Titles of several projects in one request.
-pub async fn projects(ids: &[String]) -> Result<Vec<Project>> {
+pub fn projects(ids: &[String]) -> Result<Vec<Project>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -200,38 +200,32 @@ pub async fn projects(ids: &[String]) -> Result<Vec<Project>> {
         api(),
         encode(&json!(ids).to_string())
     ))
-    .await
 }
 
 /// Raw bytes of a small file such as a project icon.
-pub async fn fetch_bytes(url: &str) -> Result<Vec<u8>> {
-    Ok(net::send(false, url, None, net::Body::Empty)
-        .await?
+pub fn fetch_bytes(url: &str) -> Result<Vec<u8>> {
+    Ok(net::send(false, url, None, net::Body::Empty)?
         .error_for_status()?
         .body)
 }
 
 /// Compatible versions of a project, newest first.
-pub async fn project_versions(
-    project: &str,
-    game_version: &str,
-    loader: &str,
-) -> Result<Vec<Version>> {
+pub fn project_versions(project: &str, game_version: &str, loader: &str) -> Result<Vec<Version>> {
     let url = format!(
         "{}/project/{project}/version?loaders={}&game_versions={}",
         api(),
         encode(&json!([loader]).to_string()),
         encode(&json!([game_version]).to_string())
     );
-    net::get_json(&url).await
+    net::get_json(&url)
 }
 
-pub async fn version(id: &str) -> Result<Version> {
-    net::get_json(&format!("{}/version/{id}", api())).await
+pub fn version(id: &str) -> Result<Version> {
+    net::get_json(&format!("{}/version/{id}", api()))
 }
 
 /// Newest compatible version for each sha1 hash that Modrinth knows.
-pub async fn latest_for_hashes(
+pub fn latest_for_hashes(
     hashes: &[String],
     game_version: &str,
     loader: &str,
@@ -243,11 +237,10 @@ pub async fn latest_for_hashes(
         &format!("{}/version_files/update", api()),
         json!({"hashes": hashes, "algorithm": "sha1", "loaders": [loader], "game_versions": [game_version]}),
     )
-    .await
 }
 
 /// Modrinth versions for installed files, keyed by sha1.
-pub async fn versions_for_hashes(hashes: &[String]) -> Result<HashMap<String, Version>> {
+pub fn versions_for_hashes(hashes: &[String]) -> Result<HashMap<String, Version>> {
     if hashes.is_empty() {
         return Ok(HashMap::new());
     }
@@ -255,23 +248,22 @@ pub async fn versions_for_hashes(hashes: &[String]) -> Result<HashMap<String, Ve
         &format!("{}/version_files", api()),
         json!({"hashes": hashes, "algorithm": "sha1"}),
     )
-    .await
 }
 
-pub async fn download_file(file: &VersionFile, dir: &Path) -> Result<()> {
+pub fn download_file(file: &VersionFile, dir: &Path) -> Result<()> {
     let dl = net::Dl::new(
         &file.url,
         dir.join(&file.filename),
         file.hashes.get("sha1").cloned(),
         Some(file.size),
     );
-    net::download_one(&dl).await
+    net::download_one(&dl)
 }
 
 /// Installs projects (at a chosen version, or the newest compatible one) plus their required
 /// dependencies. `installed` holds project ids already present in the instance and is extended
 /// with what gets installed. Returns installed file names.
-pub async fn install(
+pub fn install(
     wanted: &[(String, Option<String>)],
     game_version: &str,
     loader: &str,
@@ -285,9 +277,8 @@ pub async fn install(
             continue;
         }
         let v = match version_id {
-            Some(id) => version(&id).await?,
-            None => project_versions(&project_id, game_version, loader)
-                .await?
+            Some(id) => version(&id)?,
+            None => project_versions(&project_id, game_version, loader)?
                 .into_iter()
                 .next()
                 .with_context(|| {
@@ -295,9 +286,7 @@ pub async fn install(
                 })?,
         };
         let file = v.primary_file().context("version has no files")?;
-        download_file(file, mods_dir)
-            .await
-            .with_context(|| format!("downloading {}", file.filename))?;
+        download_file(file, mods_dir).with_context(|| format!("downloading {}", file.filename))?;
         installed.insert(v.project_id.clone());
         installed.insert(project_id);
         done.push(file.filename.clone());
@@ -310,7 +299,7 @@ pub async fn install(
                 (Some(p), _) if installed.contains(p) => {}
                 (Some(p), vid) => queue.push((p.clone(), vid.clone())),
                 (None, Some(vid)) => {
-                    let dv = version(vid).await?;
+                    let dv = version(vid)?;
                     queue.push((dv.project_id, Some(vid.clone())));
                 }
                 (None, None) => {}

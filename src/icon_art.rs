@@ -277,6 +277,117 @@ pub fn decode_png(bytes: &[u8]) -> Result<Rgba> {
     })
 }
 
+/// Decodes PNG, WebP or GIF (first frame) to RGBA, as served for Modrinth project icons.
+pub fn decode_any(bytes: &[u8]) -> Result<Rgba> {
+    let too_big = |w: u32, h: u32| w > MAX_ICON_SIDE || h > MAX_ICON_SIDE || w == 0 || h == 0;
+    if bytes.starts_with(b"\x89PNG") {
+        return decode_png(bytes);
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let mut d = image_webp::WebPDecoder::new(Cursor::new(bytes)).context("damaged WebP")?;
+        let (w, h) = d.dimensions();
+        if too_big(w, h) {
+            anyhow::bail!("image is {w}x{h}");
+        }
+        let mut buf = vec![0; d.output_buffer_size().context("image too large")?];
+        d.read_image(&mut buf).context("damaged WebP")?;
+        let pixels = if d.has_alpha() {
+            buf
+        } else {
+            buf.chunks_exact(3)
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect()
+        };
+        return Ok(Rgba {
+            width: w,
+            height: h,
+            pixels,
+        });
+    }
+    if bytes.starts_with(b"GIF8") {
+        let mut opts = gif::DecodeOptions::new();
+        opts.set_color_output(gif::ColorOutput::RGBA);
+        let mut d = opts.read_info(Cursor::new(bytes)).context("damaged GIF")?;
+        let (w, h) = (d.width() as u32, d.height() as u32);
+        if too_big(w, h) {
+            anyhow::bail!("image is {w}x{h}");
+        }
+        let frame = d
+            .read_next_frame()
+            .context("damaged GIF")?
+            .context("GIF has no frames")?;
+        // The first frame can cover only part of the canvas.
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        let (fw, fh) = (frame.width as usize, frame.height as usize);
+        for y in 0..fh {
+            let cy = y + frame.top as usize;
+            if cy >= h as usize {
+                break;
+            }
+            for x in 0..fw {
+                let cx = x + frame.left as usize;
+                if cx >= w as usize {
+                    break;
+                }
+                let s = (y * fw + x) * 4;
+                let t = (cy * w as usize + cx) * 4;
+                if let (Some(src), Some(dst)) =
+                    (frame.buffer.get(s..s + 4), pixels.get_mut(t..t + 4))
+                {
+                    dst.copy_from_slice(src);
+                }
+            }
+        }
+        return Ok(Rgba {
+            width: w,
+            height: h,
+            pixels,
+        });
+    }
+    anyhow::bail!("not a PNG, WebP or GIF image")
+}
+
+/// Shrinks to fit in `max`x`max`, keeping the aspect ratio; smaller images are left alone.
+pub fn fit(img: Rgba, max: u32) -> Rgba {
+    if img.width <= max && img.height <= max {
+        return img;
+    }
+    let scale = max as f32 / img.width.max(img.height) as f32;
+    let (w, h) = (
+        ((img.width as f32 * scale).round() as u32).max(1),
+        ((img.height as f32 * scale).round() as u32).max(1),
+    );
+    let (sw, sh) = (img.width as usize, img.height as usize);
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h as usize {
+        let y0 = y * sh / h as usize;
+        let y1 = ((y + 1) * sh).div_ceil(h as usize).clamp(y0 + 1, sh);
+        for x in 0..w as usize {
+            let x0 = x * sw / w as usize;
+            let x1 = ((x + 1) * sw).div_ceil(w as usize).clamp(x0 + 1, sw);
+            let mut acc = [0u32; 4];
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let i = (sy * sw + sx) * 4;
+                    for (a, &p) in acc.iter_mut().zip(&img.pixels[i..i + 4]) {
+                        *a += p as u32;
+                    }
+                }
+            }
+            let count = ((y1 - y0) * (x1 - x0)) as u32;
+            let o = (y * w as usize + x) * 4;
+            for (dst, a) in out[o..o + 4].iter_mut().zip(acc) {
+                *dst = (a / count) as u8;
+            }
+        }
+    }
+    Rgba {
+        width: w,
+        height: h,
+        pixels: out,
+    }
+}
+
 pub fn load_png(path: &Path) -> Result<Rgba> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     decode_png(&bytes)
@@ -363,6 +474,72 @@ pub fn ico_bytes(key: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 3x2 test picture: red, green, blue / white, black, grey.
+    const PIX: [[u8; 3]; 6] = [
+        [255, 0, 0],
+        [0, 255, 0],
+        [0, 0, 255],
+        [255; 3],
+        [0; 3],
+        [128; 3],
+    ];
+
+    fn check(img: &Rgba) {
+        assert_eq!((img.width, img.height), (3, 2));
+        for (i, p) in PIX.iter().enumerate() {
+            assert_eq!(&img.pixels[i * 4..i * 4 + 3], p, "pixel {i}");
+            assert_eq!(img.pixels[i * 4 + 3], 255);
+        }
+    }
+
+    #[test]
+    fn decodes_png_webp_gif() {
+        let rgba: Vec<u8> = PIX.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+        let png = png_bytes(&Rgba {
+            width: 3,
+            height: 2,
+            pixels: rgba.clone(),
+        })
+        .unwrap();
+        check(&decode_any(&png).unwrap());
+
+        let mut webp = Vec::new();
+        image_webp::WebPEncoder::new(&mut webp)
+            .encode(&rgba, 3, 2, image_webp::ColorType::Rgba8)
+            .unwrap();
+        check(&decode_any(&webp).unwrap());
+
+        let mut gif_bytes = Vec::new();
+        {
+            let palette: Vec<u8> = PIX.iter().flatten().copied().collect();
+            let mut enc = gif::Encoder::new(&mut gif_bytes, 3, 2, &palette).unwrap();
+            let frame = gif::Frame {
+                width: 3,
+                height: 2,
+                buffer: std::borrow::Cow::Owned(vec![0, 1, 2, 3, 4, 5]),
+                ..Default::default()
+            };
+            enc.write_frame(&frame).unwrap();
+        }
+        check(&decode_any(&gif_bytes).unwrap());
+
+        assert!(decode_any(b"plain text").is_err());
+        assert!(decode_any(b"RIFF\0\0\0\0WEBPxxxx").is_err());
+        assert!(decode_any(b"GIF89a").is_err());
+    }
+
+    #[test]
+    fn fit_keeps_aspect() {
+        let img = Rgba {
+            width: 100,
+            height: 50,
+            pixels: vec![200; 100 * 50 * 4],
+        };
+        let small = fit(img, 32);
+        assert_eq!((small.width, small.height), (32, 16));
+        assert!(small.pixels.iter().all(|&p| p == 200));
+    }
 
     #[test]
     fn ico_layout() {
