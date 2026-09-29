@@ -307,12 +307,10 @@ fn icon_grid(app: &mut App, ui: &mut egui::Ui, current: &str) -> Option<String> 
 }
 
 fn add_custom_icon(app: &mut App) -> Option<String> {
-    let file = rfd::FileDialog::new()
-        .add_filter("PNG image", &["png"])
-        .pick_file()?;
+    let file = crate::sysdialog::pick_file("Choose an icon", Some(("PNG image", &["png"])))?;
     let name = file.file_name()?.to_string_lossy().to_string();
     // Reject files that aren't readable images before copying them in.
-    if let Err(e) = image::open(&file) {
+    if let Err(e) = crate::icon_art::load_png(&file) {
         app.toast(format!("{name} can't be used as an icon: {e}"), true);
         return None;
     }

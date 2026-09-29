@@ -19,10 +19,54 @@ pub fn root() -> &'static Path {
         {
             return dir;
         }
-        directories::BaseDirs::new()
-            .map(|b| b.data_dir().join(APP_NAME))
+        data_dir()
+            .map(|d| d.join(APP_NAME))
             .unwrap_or_else(|| PathBuf::from(APP_NAME))
     })
+}
+
+fn env_dir(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+pub fn home_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        env_dir("USERPROFILE")
+    } else {
+        env_dir("HOME")
+    }
+}
+
+/// %APPDATA% on Windows, ~/Library/Application Support on macOS, $XDG_DATA_HOME or
+/// ~/.local/share elsewhere.
+pub fn data_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        env_dir("APPDATA")
+    } else if cfg!(target_os = "macos") {
+        home_dir().map(|h| h.join("Library/Application Support"))
+    } else {
+        env_dir("XDG_DATA_HOME").or_else(|| home_dir().map(|h| h.join(".local/share")))
+    }
+}
+
+/// The user's desktop folder on Linux: XDG_DESKTOP_DIR from ~/.config/user-dirs.dirs, else ~/Desktop.
+#[cfg(not(windows))]
+pub fn desktop_dir() -> Option<PathBuf> {
+    let home = home_dir()?;
+    let config = env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
+    let from_file = std::fs::read_to_string(config.join("user-dirs.dirs"))
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|l| {
+                let value = l.strip_prefix("XDG_DESKTOP_DIR=")?.trim().trim_matches('"');
+                Some(PathBuf::from(
+                    value.replace("$HOME", &home.to_string_lossy()),
+                ))
+            })
+        });
+    Some(from_file.unwrap_or_else(|| home.join("Desktop")))
 }
 
 pub fn instances() -> PathBuf {

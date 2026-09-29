@@ -29,7 +29,7 @@ pub fn sha1_file(path: &Path) -> Result<String> {
         }
         h.update(&buf[..n]);
     }
-    Ok(hex::encode(h.finalize()))
+    Ok(hex(&h.finalize()))
 }
 
 /// `group:artifact:version[:classifier][@ext]` -> `group/path/artifact/version/artifact-version[-classifier].ext`
@@ -73,10 +73,7 @@ pub fn load_or_default<T: DeserializeOwned + Default>(path: &Path) -> (T, Option
     match read_json(path) {
         Ok(v) => (v, None),
         Err(e) => {
-            let backup = path.with_extension(format!(
-                "json.broken-{}",
-                chrono::Local::now().format("%Y%m%d-%H%M%S")
-            ));
+            let backup = path.with_extension(format!("json.broken-{}", unix_now()));
             let kept = std::fs::rename(path, &backup).is_ok();
             let file = path
                 .file_name()
@@ -122,9 +119,75 @@ pub fn sanitize_name(name: &str) -> String {
     if s.is_empty() { "instance".into() } else { s }
 }
 
+/// Opens a folder in Explorer / the file manager, creating it first.
 pub fn open_path(path: &Path) {
     let _ = std::fs::create_dir_all(path);
-    let _ = open::that_detached(path);
+    open(path.as_os_str());
+}
+
+/// Opens a web page in the default browser.
+pub fn open_url(url: &str) {
+    open(std::ffi::OsStr::new(url));
+}
+
+#[cfg(windows)]
+fn open(target: &std::ffi::OsStr) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let wide: Vec<u16> = target.encode_wide().chain(Some(0)).collect();
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    // ShellExecuteW hands the path/URL to Explorer or the default browser without a console.
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn open(target: &std::ffi::OsStr) {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(opener)
+        .arg(target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// Seconds since 1970.
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Milliseconds since 1970.
+pub fn unix_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
+}
+
+/// Lowercase hex of bytes.
+pub fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push(DIGITS[(b >> 4) as usize] as char);
+        s.push(DIGITS[(b & 15) as usize] as char);
+    }
+    s
 }
 
 pub fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
@@ -181,6 +244,11 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hex_digits() {
+        assert_eq!(hex(&[0x00, 0x0f, 0xa5, 0xff]), "000fa5ff");
+    }
 
     #[test]
     fn natural() {

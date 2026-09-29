@@ -124,13 +124,11 @@ pub async fn latest_for_hashes(
     if hashes.is_empty() {
         return Ok(HashMap::new());
     }
-    let resp = net::client()
-        .post(format!("{API}/version_files/update"))
-        .json(&json!({"hashes": hashes, "algorithm": "sha1", "loaders": [loader], "game_versions": [game_version]}))
-        .send()
-        .await?
-        .error_for_status()?;
-    Ok(resp.json().await?)
+    net::post_json(
+        &format!("{API}/version_files/update"),
+        json!({"hashes": hashes, "algorithm": "sha1", "loaders": [loader], "game_versions": [game_version]}),
+    )
+    .await
 }
 
 /// Modrinth versions for installed files, keyed by sha1.
@@ -138,13 +136,11 @@ pub async fn versions_for_hashes(hashes: &[String]) -> Result<HashMap<String, Ve
     if hashes.is_empty() {
         return Ok(HashMap::new());
     }
-    let resp = net::client()
-        .post(format!("{API}/version_files"))
-        .json(&json!({"hashes": hashes, "algorithm": "sha1"}))
-        .send()
-        .await?
-        .error_for_status()?;
-    Ok(resp.json().await?)
+    net::post_json(
+        &format!("{API}/version_files"),
+        json!({"hashes": hashes, "algorithm": "sha1"}),
+    )
+    .await
 }
 
 pub async fn download_file(file: &VersionFile, dir: &Path) -> Result<()> {

@@ -205,7 +205,6 @@ mod platform {
             &icon,
             icon_art::png_bytes(&icon_art::render(&inst.cfg.icon, 256)?)?,
         )?;
-        let home = directories::BaseDirs::new().context("no home folder")?;
         let entry = desktop_entry(inst, account, exe, &icon);
         let file = format!(
             "{}-{}.desktop",
@@ -215,10 +214,10 @@ mod platform {
         let mut written = Vec::new();
         for place in places {
             let folder = match place {
-                Place::Desktop => directories::UserDirs::new()
-                    .and_then(|u| u.desktop_dir().map(Path::to_path_buf))
-                    .unwrap_or_else(|| home.home_dir().join("Desktop")),
-                Place::StartMenu => home.data_dir().join("applications"),
+                Place::Desktop => paths::desktop_dir().context("no home folder")?,
+                Place::StartMenu => paths::data_dir()
+                    .context("no home folder")?
+                    .join("applications"),
             };
             std::fs::create_dir_all(&folder)
                 .with_context(|| format!("creating {}", folder.display()))?;

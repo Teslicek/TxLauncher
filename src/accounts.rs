@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::Duration;
 
-use crate::{net, paths, util};
+use crate::net::{self, Body};
+use crate::{paths, util};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -50,9 +51,7 @@ impl Account {
     /// True if the Minecraft token is missing or expires within 5 minutes.
     pub fn needs_refresh(&self) -> bool {
         match &self.kind {
-            AccountKind::Microsoft { expires_at, .. } => {
-                chrono::Utc::now().timestamp() + 300 >= *expires_at
-            }
+            AccountKind::Microsoft { expires_at, .. } => util::unix_now() + 300 >= *expires_at,
             AccountKind::Offline => false,
         }
     }
@@ -63,7 +62,7 @@ pub fn offline_uuid(name: &str) -> String {
     let mut h: [u8; 16] = Md5::digest(format!("OfflinePlayer:{name}").as_bytes()).into();
     h[6] = (h[6] & 0x0f) | 0x30;
     h[8] = (h[8] & 0x3f) | 0x80;
-    hex::encode(h)
+    util::hex(&h)
 }
 
 pub fn valid_offline_name(name: &str) -> bool {
@@ -142,14 +141,18 @@ pub async fn start_device_login(client_id: &str) -> Result<DeviceCode> {
     if client_id.trim().is_empty() {
         bail!("No Microsoft client ID set. Add one under Settings first.");
     }
-    let resp = net::client()
-        .post(MS_DEVICE_URL)
-        .form(&[("client_id", client_id.trim()), ("scope", SCOPE)])
-        .send()
-        .await?;
-    let status = resp.status();
-    let body = resp.text().await?;
-    if !status.is_success() {
+    let resp = net::send(
+        true,
+        MS_DEVICE_URL,
+        None,
+        Body::Form(vec![
+            ("client_id", client_id.trim().to_string()),
+            ("scope", SCOPE.to_string()),
+        ]),
+    )
+    .await?;
+    let body = resp.text();
+    if !resp.is_success() {
         let err: Option<MsError> = serde_json::from_str(&body).ok();
         let desc = err.map(|e| e.error_description).unwrap_or(body);
         if desc.contains("AADSTS700016") {
@@ -179,18 +182,22 @@ pub async fn finish_device_login(client_id: &str, code: &DeviceCode) -> Result<A
         if std::time::Instant::now() > deadline {
             bail!("The login code expired. Try again.");
         }
-        let resp = net::client()
-            .post(MS_TOKEN_URL)
-            .form(&[
-                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                ("client_id", client_id.trim()),
-                ("device_code", code.device_code.as_str()),
-            ])
-            .send()
-            .await?;
-        let ok = resp.status().is_success();
-        let body = resp.text().await?;
-        if ok {
+        let resp = net::send(
+            true,
+            MS_TOKEN_URL,
+            None,
+            Body::Form(vec![
+                (
+                    "grant_type",
+                    "urn:ietf:params:oauth:grant-type:device_code".to_string(),
+                ),
+                ("client_id", client_id.trim().to_string()),
+                ("device_code", code.device_code.clone()),
+            ]),
+        )
+        .await?;
+        let body = resp.text();
+        if resp.is_success() {
             break serde_json::from_str::<MsToken>(&body)?;
         }
         let err: MsError = serde_json::from_str(&body).context("unexpected token response")?;
@@ -209,21 +216,29 @@ pub async fn refresh(client_id: &str, account: &Account) -> Result<Account> {
     let AccountKind::Microsoft { refresh_token, .. } = &account.kind else {
         return Ok(account.clone());
     };
-    let resp = net::client()
-        .post(MS_TOKEN_URL)
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("client_id", client_id.trim()),
-            ("refresh_token", refresh_token.as_str()),
-            ("scope", SCOPE),
-        ])
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        bail!("Microsoft session expired, please log in again ({body})");
+    let resp = net::send(
+        true,
+        MS_TOKEN_URL,
+        None,
+        Body::Form(vec![
+            ("grant_type", "refresh_token".to_string()),
+            ("client_id", client_id.trim().to_string()),
+            ("refresh_token", refresh_token.clone()),
+            ("scope", SCOPE.to_string()),
+        ]),
+    )
+    .await?;
+    if !resp.is_success() {
+        let desc = serde_json::from_slice::<MsError>(&resp.body)
+            .map(|e| e.error_description)
+            .unwrap_or_default();
+        let short = desc.split(" Trace ID").next().unwrap_or("").trim();
+        bail!(
+            "The Microsoft login for {} expired; log in again in Settings > Accounts. {short}",
+            account.name
+        );
     }
-    let token: MsToken = resp.json().await?;
+    let token: MsToken = resp.json()?;
     minecraft_login(token.access_token, token.refresh_token).await
 }
 
@@ -258,32 +273,30 @@ struct McProfile {
 }
 
 async fn minecraft_login(ms_access: String, ms_refresh: String) -> Result<Account> {
-    let c = net::client();
-    let xbl: XblResponse = c
-        .post("https://user.auth.xboxlive.com/user/authenticate")
-        .json(&json!({
+    let xbl: XblResponse = net::post_json(
+        "https://user.auth.xboxlive.com/user/authenticate",
+        json!({
             "Properties": {"AuthMethod": "RPS", "SiteName": "user.auth.xboxlive.com", "RpsTicket": format!("d={ms_access}")},
             "RelyingParty": "http://auth.xboxlive.com",
             "TokenType": "JWT"
-        }))
-        .send()
-        .await?
-        .error_for_status()
-        .context("Xbox Live authentication failed")?
-        .json()
-        .await?;
+        }),
+    )
+    .await
+    .context("Xbox Live authentication failed")?;
 
-    let resp = c
-        .post("https://xsts.auth.xboxlive.com/xsts/authorize")
-        .json(&json!({
+    let resp = net::send(
+        true,
+        "https://xsts.auth.xboxlive.com/xsts/authorize",
+        None,
+        Body::Json(json!({
             "Properties": {"SandboxId": "RETAIL", "UserTokens": [xbl.token]},
             "RelyingParty": "rp://api.minecraftservices.com/",
             "TokenType": "JWT"
-        }))
-        .send()
-        .await?;
-    if resp.status().as_u16() == 401 {
-        let v: serde_json::Value = resp.json().await.unwrap_or_default();
+        })),
+    )
+    .await?;
+    if resp.status == 401 {
+        let v: serde_json::Value = resp.json().unwrap_or_default();
         let msg = match v["XErr"].as_u64() {
             Some(2148916233) => {
                 "This Microsoft account has no Xbox profile. Sign in once at xbox.com to create one."
@@ -297,7 +310,7 @@ async fn minecraft_login(ms_access: String, ms_refresh: String) -> Result<Accoun
         };
         bail!(msg);
     }
-    let xsts: XblResponse = resp.error_for_status()?.json().await?;
+    let xsts: XblResponse = resp.error_for_status()?.json()?;
     let uhs = &xsts
         .display_claims
         .xui
@@ -305,25 +318,24 @@ async fn minecraft_login(ms_access: String, ms_refresh: String) -> Result<Accoun
         .context("XSTS response has no user hash")?
         .uhs;
 
-    let mc: McLogin = c
-        .post("https://api.minecraftservices.com/authentication/login_with_xbox")
-        .json(&json!({"identityToken": format!("XBL3.0 x={uhs};{}", xsts.token)}))
-        .send()
-        .await?
-        .error_for_status()
-        .context("Minecraft login failed. If this keeps happening, the client ID may not be approved for Minecraft.")?
-        .json()
-        .await?;
+    let mc: McLogin = net::post_json(
+        "https://api.minecraftservices.com/authentication/login_with_xbox",
+        json!({"identityToken": format!("XBL3.0 x={uhs};{}", xsts.token)}),
+    )
+    .await
+    .context("Minecraft login failed. If this keeps happening, the client ID may not be approved for Minecraft.")?;
 
-    let resp = c
-        .get("https://api.minecraftservices.com/minecraft/profile")
-        .bearer_auth(&mc.access_token)
-        .send()
-        .await?;
-    if resp.status().as_u16() == 404 {
+    let resp = net::send(
+        false,
+        "https://api.minecraftservices.com/minecraft/profile",
+        Some(mc.access_token.clone()),
+        Body::Empty,
+    )
+    .await?;
+    if resp.status == 404 {
         bail!("This Microsoft account does not own Minecraft: Java Edition.");
     }
-    let profile: McProfile = resp.error_for_status()?.json().await?;
+    let profile: McProfile = resp.error_for_status()?.json()?;
 
     Ok(Account {
         uuid: profile.id,
@@ -331,7 +343,7 @@ async fn minecraft_login(ms_access: String, ms_refresh: String) -> Result<Accoun
         kind: AccountKind::Microsoft {
             refresh_token: ms_refresh,
             access_token: mc.access_token,
-            expires_at: chrono::Utc::now().timestamp() + mc.expires_in,
+            expires_at: util::unix_now() + mc.expires_in,
         },
     })
 }

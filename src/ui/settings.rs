@@ -55,7 +55,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, page: SettingsPage) {
             for (p, label) in PAGES {
                 if table_row(ui, page == *p, &[label], &[150.0]).clicked() {
                     app.view = View::Settings(*p);
-                    if *p == SettingsPage::Java && app.javas.is_empty() {
+                    if *p == SettingsPage::Java && !app.java_scanned {
                         app.scan_java();
                     }
                 }
@@ -337,7 +337,7 @@ fn accounts_page(app: &mut App, ui: &mut egui::Ui) {
                             ui.ctx().copy_text(code.user_code.clone());
                         }
                         if ui.button("Open page").clicked() {
-                            let _ = open::that_detached(&code.verification_uri);
+                            crate::util::open_url(&code.verification_uri);
                         }
                     });
                     ui.horizontal(|ui| {

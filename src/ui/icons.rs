@@ -19,9 +19,17 @@ fn builtin_image(key: &str) -> ColorImage {
 }
 
 fn file_image(name: &str) -> Option<ColorImage> {
-    let img = image::open(paths::icons().join(name)).ok()?.into_rgba8();
-    let size = [img.width() as usize, img.height() as usize];
-    Some(ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
+    let img = crate::icon_art::load_png(&paths::icons().join(name)).ok()?;
+    // Icons are drawn at 64 px at most; keeping a bigger texture only costs memory.
+    let img = if img.width > 64 || img.height > 64 {
+        crate::icon_art::resize(&img, 64)
+    } else {
+        img
+    };
+    Some(ColorImage::from_rgba_unmultiplied(
+        [img.width as usize, img.height as usize],
+        &img.pixels,
+    ))
 }
 
 /// Custom icons the user added (PNG files in the icons folder).

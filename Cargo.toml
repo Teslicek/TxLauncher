@@ -5,24 +5,15 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.104"
-chrono = { version = "0.4.45", features = ["serde"] }
-directories = "6.0.0"
 eframe = { version = "0.35.0", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
-flate2 = "1.1.10"
-futures = "0.3.34"
-hex = "0.4.3"
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
 md-5 = "0.11.0"
-open = "5.4.4"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json", "stream", "gzip", "http2"] }
-rfd = "0.17.2"
+png = "0.18"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha1 = "0.11.0"
-sha2 = "0.11.0"
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "fs", "process", "io-util", "sync", "time"] }
-uuid = { version = "1.26.1", features = ["v4"] }
-zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
+zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [profile.release]
 opt-level = 3
@@ -36,4 +27,15 @@ strip = true
 opt-level = 2
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
+# Windows' own TLS (SChannel) and certificate store.
+ureq = { version = "3.4", default-features = false, features = ["gzip", "native-tls-no-default"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_System_SystemInformation",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(not(windows))'.dependencies]
+ureq = { version = "3.4", default-features = false, features = ["gzip", "rustls"] }

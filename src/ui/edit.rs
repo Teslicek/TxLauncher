@@ -46,7 +46,11 @@ pub struct EditState {
     selected_mods: HashSet<PathBuf>,
     log_filter: String,
     log_follow: bool,
-    log_file: Option<(String, Vec<String>)>,
+    log_file: Option<LoadedLog>,
+    log_files: Option<Vec<PathBuf>>,
+    log_generation: u64,
+    live_filter: FilterCache,
+    file_filter: FilterCache,
     version: Option<VersionDraft>,
 }
 
@@ -61,6 +65,10 @@ impl Default for EditState {
             log_filter: String::new(),
             log_follow: true,
             log_file: None,
+            log_files: None,
+            log_generation: 0,
+            live_filter: FilterCache::default(),
+            file_filter: FilterCache::default(),
             version: None,
         }
     }
@@ -138,6 +146,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
                 if table_row(ui, app.edit.page == *page, &[label], &[150.0]).clicked() {
                     app.edit.page = *page;
+                    // Re-list log files on each visit so new logs show up.
+                    app.edit.log_files = None;
                 }
             }
         });
@@ -350,6 +360,9 @@ fn version_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
         });
 
     let Some(action) = action else { return };
+    if action == "change" {
+        app.ensure_manifest();
+    }
     let edit = &mut app.edit;
     match action {
         "change" | "fabric" => {
@@ -680,10 +693,8 @@ fn mods_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
             }
         }
         Some("add") => {
-            if let Some(files) = rfd::FileDialog::new()
-                .add_filter("Mod", &["jar"])
-                .pick_files()
-            {
+            let files = crate::sysdialog::pick_files("Add mod files", Some(("Mod", &["jar"])));
+            if !files.is_empty() {
                 let dir = inst.mods_dir();
                 let _ = std::fs::create_dir_all(&dir);
                 for f in files {
@@ -721,7 +732,7 @@ fn mods_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
     }
 }
 
-fn check_updates(app: &mut App, inst: &Instance, list: Vec<crate::mods::ModEntry>) {
+fn check_updates(app: &mut App, inst: &Instance, list: std::sync::Arc<Vec<crate::mods::ModEntry>>) {
     app.update_busy.insert(inst.id.clone());
     let (id, game, loader) = (
         inst.id.clone(),
@@ -730,6 +741,7 @@ fn check_updates(app: &mut App, inst: &Instance, list: Vec<crate::mods::ModEntry
     );
     app.spawn(async move {
         let result = async {
+            let list = tokio::task::spawn_blocking(move || crate::mods::with_hashes(&list)).await?;
             let hashes: Vec<String> = list
                 .iter()
                 .filter(|m| !m.sha1.is_empty())
@@ -936,13 +948,16 @@ fn browse_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
             inst.cfg.game_version.clone(),
             loader_name(inst),
         );
-        let known: Vec<String> = app
-            .mods
-            .get(&inst.id)
-            .map(|l| l.iter().map(|m| m.sha1.clone()).collect())
-            .unwrap_or_default();
+        let listed = app.mods.get(&inst.id).cloned().unwrap_or_default();
         app.spawn(async move {
             let result = async {
+                let known: Vec<String> =
+                    tokio::task::spawn_blocking(move || crate::mods::with_hashes(&listed))
+                        .await?
+                        .into_iter()
+                        .map(|m| m.sha1)
+                        .filter(|h| !h.is_empty())
+                        .collect();
                 // Project ids of what's already installed, so dependencies aren't downloaded twice.
                 let mut installed: HashSet<String> = modrinth::versions_for_hashes(&known)
                     .await
@@ -974,7 +989,14 @@ fn level_color(level: Level) -> Color32 {
     }
 }
 
-fn log_view(ui: &mut egui::Ui, lines: &[(String, Level)], follow: bool) {
+/// Draws a log with only the visible rows laid out. `row(i)` gives the text and level of the
+/// i-th shown line; nothing is copied per frame.
+fn log_view<'a>(
+    ui: &mut egui::Ui,
+    count: usize,
+    follow: bool,
+    row: impl Fn(usize) -> (&'a str, Level),
+) {
     egui::Frame::new()
         .fill(theme::BASE)
         .stroke(egui::Stroke::new(1.0, theme::BORDER))
@@ -986,11 +1008,12 @@ fn log_view(ui: &mut egui::Ui, lines: &[(String, Level)], follow: bool) {
                 .auto_shrink(false)
                 .max_height(height)
                 .stick_to_bottom(follow)
-                .show_rows(ui, row_height, lines.len(), |ui, range| {
-                    for (text, level) in &lines[range] {
+                .show_rows(ui, row_height, count, |ui, range| {
+                    for i in range {
+                        let (text, level) = row(i);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(text).monospace().color(level_color(*level)),
+                                RichText::new(text).monospace().color(level_color(level)),
                             )
                             .extend(),
                         );
@@ -999,15 +1022,45 @@ fn log_view(ui: &mut egui::Ui, lines: &[(String, Level)], follow: bool) {
         });
 }
 
+/// Indices of the lines matching the search box, recomputed only when the log or the search
+/// text changes. `source` identifies the log (run number / loaded file); `version` its content.
+#[derive(Default)]
+pub struct FilterCache {
+    key: Option<(u64, u64, String)>,
+    rows: Vec<usize>,
+}
+
+impl FilterCache {
+    fn rows<'a>(
+        &mut self,
+        source: u64,
+        version: u64,
+        filter: &str,
+        lines: impl Iterator<Item = &'a str>,
+    ) -> &[usize] {
+        let key = (source, version, filter.to_string());
+        if self.key.as_ref() != Some(&key) {
+            let needle = filter.to_lowercase();
+            self.rows = lines
+                .enumerate()
+                .filter(|(_, l)| l.to_lowercase().contains(&needle))
+                .map(|(i, _)| i)
+                .collect();
+            self.key = Some(key);
+        }
+        &self.rows
+    }
+}
+
 fn log_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
     page_title(ui, "Minecraft Log");
     // Runs of this instance, newest first. With several accounts running, pick whose log to see.
-    let runs: Vec<(u64, String, bool)> = app
+    let runs: Vec<(u64, &str, bool)> = app
         .sessions
         .iter()
         .rev()
         .filter(|s| s.inst == inst.id)
-        .map(|s| (s.run, s.account.clone(), s.running))
+        .map(|s| (s.run, s.account.as_str(), s.running))
         .collect();
     let edit = &mut app.edit;
     if edit
@@ -1050,38 +1103,50 @@ fn log_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
             });
         ui.add_space(4.0);
     }
-    let filter = edit.log_filter.to_lowercase();
-    let lines: Vec<(String, Level)> = match session {
-        Some(s) => s
-            .log
-            .lines
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|l| filter.is_empty() || l.text.to_lowercase().contains(&filter))
-            .map(|l| (l.text.clone(), l.level))
-            .collect(),
-        None => vec![(
-            "Launch the instance to see its log here. Older logs are under \"Other Logs\".".into(),
-            Level::Launcher,
-        )],
-    };
-    log_view(ui, &lines, edit.log_follow);
+    match session {
+        Some(s) => {
+            let lines = s.log.lines.lock().unwrap();
+            if edit.log_filter.is_empty() {
+                log_view(ui, lines.len(), edit.log_follow, |i| {
+                    (lines[i].text.as_str(), lines[i].level)
+                });
+            } else {
+                // Dropped + version change whenever lines are added or rotated out.
+                let version = s.log.version.load(std::sync::atomic::Ordering::Relaxed);
+                let rows = edit.live_filter.rows(
+                    s.run,
+                    version,
+                    &edit.log_filter,
+                    lines.iter().map(|l| l.text.as_str()),
+                );
+                log_view(ui, rows.len(), edit.log_follow, |i| {
+                    (lines[rows[i]].text.as_str(), lines[rows[i]].level)
+                });
+            }
+        }
+        None => log_view(ui, 1, false, |_| {
+            (
+                "Launch the instance to see its log here. Older logs are under \"Other Logs\".",
+                Level::Launcher,
+            )
+        }),
+    }
     ui.horizontal(|ui| {
         ui.checkbox(&mut edit.log_follow, "Keep updating");
-        if ui.button("Copy").clicked() {
-            ui.ctx().copy_text(
-                lines
-                    .iter()
-                    .map(|(t, _)| t.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            );
+        if ui.button("Copy").clicked()
+            && let Some(s) = session
+        {
+            let lines = s.log.lines.lock().unwrap();
+            let text: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+            ui.ctx().copy_text(text.join("\n"));
         }
         if ui.button("Clear").clicked()
             && let Some(s) = session
         {
             s.log.lines.lock().unwrap().clear();
+            s.log
+                .version
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         ui.separator();
         ui.label("Search:");
@@ -1092,7 +1157,8 @@ fn log_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
     });
 }
 
-fn read_log_file(path: &std::path::Path) -> std::io::Result<Vec<String>> {
+/// Reads a log (plain or .gz) and colours each line once.
+fn read_log_file(path: &std::path::Path) -> std::io::Result<Vec<(String, Level)>> {
     let bytes = std::fs::read(path)?;
     let text = if path.extension().is_some_and(|e| e == "gz") {
         let mut s = String::new();
@@ -1101,7 +1167,14 @@ fn read_log_file(path: &std::path::Path) -> std::io::Result<Vec<String>> {
     } else {
         String::from_utf8_lossy(&bytes).into_owned()
     };
-    Ok(text.lines().map(String::from).collect())
+    let mut prev = Level::Info;
+    Ok(text
+        .lines()
+        .map(|l| {
+            prev = launch::classify(l, prev);
+            (l.to_string(), prev)
+        })
+        .collect())
 }
 
 fn log_files(inst: &Instance) -> Vec<PathBuf> {
@@ -1134,42 +1207,82 @@ fn log_files(inst: &Instance) -> Vec<PathBuf> {
         own.sort();
         files.extend(own);
     }
+    // Crash reports, newest first.
+    if let Ok(rd) = std::fs::read_dir(inst.game_dir().join("crash-reports")) {
+        let mut crashes: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        crashes.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+        files.extend(crashes);
+    }
     files
+}
+
+pub struct LoadedLog {
+    name: String,
+    lines: Vec<(String, Level)>,
+    /// Changes on every load so the filter cache knows the content changed.
+    generation: u64,
 }
 
 fn other_logs_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
     page_title(ui, "Other Logs");
-    let files = log_files(inst);
     let edit = &mut app.edit;
+    // The folder is listed once per visit (and on Reload), not every frame.
+    let files = edit
+        .log_files
+        .get_or_insert_with(|| log_files(inst))
+        .clone();
+    let load = |edit: &mut EditState, path: &PathBuf| -> Option<String> {
+        match read_log_file(path) {
+            Ok(lines) => {
+                edit.log_generation += 1;
+                edit.log_file = Some(LoadedLog {
+                    name: path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string(),
+                    lines,
+                    generation: edit.log_generation,
+                });
+                None
+            }
+            Err(e) => Some(format!("{}: {e}", path.display())),
+        }
+    };
+    let mut error = None;
     if edit.log_file.is_none()
         && let Some(first) = files.first()
-        && let Ok(lines) = read_log_file(first)
     {
-        edit.log_file = Some((
-            first.file_name().unwrap().to_string_lossy().to_string(),
-            lines,
-        ));
+        error = load(edit, first);
     }
     let mut choice = None;
-    let mut error = None;
+    let mut reload = false;
     ui.horizontal(|ui| {
         let current = edit
             .log_file
             .as_ref()
-            .map(|(n, _)| n.clone())
+            .map(|l| l.name.clone())
             .unwrap_or_else(|| "No logs".into());
         egui::ComboBox::from_id_salt("other_log")
             .selected_text(&current)
             .width(300.0)
             .show_ui(ui, |ui| {
-                for f in files.iter().take(60) {
-                    let name = f.file_name().unwrap().to_string_lossy().to_string();
-                    if ui.selectable_label(name == current, &name).clicked() {
+                for f in files.iter().take(80) {
+                    let name = f.file_name().unwrap_or_default().to_string_lossy();
+                    if ui
+                        .selectable_label(name == current, name.as_ref())
+                        .clicked()
+                    {
                         choice = Some(f.clone());
                     }
                 }
             });
         if ui.button("Reload").clicked() {
+            reload = true;
             choice = files
                 .iter()
                 .find(|f| {
@@ -1179,38 +1292,38 @@ fn other_logs_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
                 .cloned();
         }
         if ui.button("Copy").clicked()
-            && let Some((_, lines)) = &edit.log_file
+            && let Some(log) = &edit.log_file
         {
-            ui.ctx().copy_text(lines.join("\n"));
+            let text: Vec<&str> = log.lines.iter().map(|(t, _)| t.as_str()).collect();
+            ui.ctx().copy_text(text.join("\n"));
         }
         if ui.button("Open folder").clicked() {
             util::open_path(&inst.game_dir().join("logs"));
         }
     });
-    if let Some(p) = choice {
-        match read_log_file(&p) {
-            Ok(lines) => {
-                edit.log_file = Some((p.file_name().unwrap().to_string_lossy().to_string(), lines))
-            }
-            Err(e) => error = Some(e.to_string()),
-        }
+    if reload {
+        edit.log_files = None;
     }
-    let filter = edit.log_filter.to_lowercase();
-    let mut prev = Level::Info;
-    let lines: Vec<(String, Level)> = edit
-        .log_file
-        .as_ref()
-        .map(|(_, l)| {
-            l.iter()
-                .map(|t| {
-                    prev = launch::classify(t, prev);
-                    (t.clone(), prev)
-                })
-                .filter(|(t, _)| filter.is_empty() || t.to_lowercase().contains(&filter))
-                .collect()
-        })
-        .unwrap_or_default();
-    log_view(ui, &lines, false);
+    if let Some(p) = choice {
+        error = error.or(load(edit, &p));
+    }
+    match &edit.log_file {
+        Some(log) if !edit.log_filter.is_empty() => {
+            let rows = edit.file_filter.rows(
+                log.generation,
+                0,
+                &edit.log_filter,
+                log.lines.iter().map(|(t, _)| t.as_str()),
+            );
+            log_view(ui, rows.len(), false, |i| {
+                (log.lines[rows[i]].0.as_str(), log.lines[rows[i]].1)
+            });
+        }
+        Some(log) => log_view(ui, log.lines.len(), false, |i| {
+            (log.lines[i].0.as_str(), log.lines[i].1)
+        }),
+        None => log_view(ui, 1, false, |_| ("No log files yet.", Level::Launcher)),
+    }
     ui.horizontal(|ui| {
         ui.label("Search:");
         ui.add(egui::TextEdit::singleline(&mut edit.log_filter).desired_width(200.0));
@@ -1224,10 +1337,10 @@ fn other_logs_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
 
 fn settings_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
     page_title(ui, "Settings");
-    if app.javas.is_empty() && !app.java_scanning {
+    if !app.java_scanned {
         app.scan_java();
     }
-    let javas = app.javas.clone();
+    let javas = &app.javas;
     let global = (app.cfg.min_memory_mb, app.cfg.max_memory_mb);
     let mut cfg = inst.cfg.clone();
     let mut action = None;
@@ -1257,7 +1370,7 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
                                     None,
                                     "Automatic (Mojang runtime)",
                                 );
-                                for j in &javas {
+                                for j in javas {
                                     ui.selectable_value(
                                         &mut cfg.java_path,
                                         Some(j.path.clone()),
@@ -1391,18 +1504,17 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
         app.check_java(&inst.id, path);
     }
     // Settings apply as they are changed, like Prism.
-    if serde_json::to_string(&cfg).ok() != serde_json::to_string(&inst.cfg).ok() {
+    if cfg != inst.cfg {
         app.update_instance(&inst.id, |c| *c = cfg);
     }
 }
 
 /// File picker for a Java executable.
 pub fn pick_java_file() -> Option<PathBuf> {
-    let dialog = rfd::FileDialog::new().set_title("Select java.exe or javaw.exe");
-    let dialog = if cfg!(windows) {
-        dialog.add_filter("Java", &["exe"])
+    let filter: Option<crate::sysdialog::Filter> = if cfg!(windows) {
+        Some(("Java", &["exe"]))
     } else {
-        dialog
+        None
     };
-    dialog.pick_file()
+    crate::sysdialog::pick_file("Select java.exe or javaw.exe", filter)
 }

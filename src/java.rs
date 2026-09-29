@@ -172,8 +172,12 @@ pub async fn scan() -> Vec<JavaInstall> {
     let exes = tokio::task::spawn_blocking(candidates)
         .await
         .unwrap_or_default();
-    let found = futures::future::join_all(exes.iter().map(|e| probe(e))).await;
-    let mut list: Vec<JavaInstall> = found.into_iter().flatten().collect();
+    // Probe all candidates at once; each probe waits on its own `java -version` process.
+    let mut probes = tokio::task::JoinSet::new();
+    for exe in exes {
+        probes.spawn(async move { probe(&exe).await });
+    }
+    let mut list: Vec<JavaInstall> = probes.join_all().await.into_iter().flatten().collect();
     list.sort_by(|a, b| b.major.cmp(&a.major).then(a.path.cmp(&b.path)));
     list
 }

@@ -3,6 +3,7 @@
 
 use anyhow::{Context, Result};
 use std::io::Cursor;
+use std::path::Path;
 
 use crate::paths;
 
@@ -233,27 +234,115 @@ pub fn builtin_rgba(key: &str) -> Vec<u8> {
     out
 }
 
-/// The icon (built-in key or `file:<name>`) as a `size`x`size` image.
-pub fn render(key: &str, size: u32) -> Result<image::RgbaImage> {
-    let img = match key.strip_prefix("file:") {
-        Some(name) => image::open(paths::icons().join(name))
-            .with_context(|| format!("reading icon {name}"))?
-            .into_rgba8(),
-        None => image::RgbaImage::from_raw(16, 16, builtin_rgba(key)).context("icon size")?,
-    };
-    // Nearest keeps pixel art crisp; smooth scaling suits larger photos/logos.
-    let filter = if img.width() <= 64 {
-        image::imageops::FilterType::Nearest
-    } else {
-        image::imageops::FilterType::Lanczos3
-    };
-    Ok(image::imageops::resize(&img, size, size, filter))
+/// An 8-bit RGBA image.
+pub struct Rgba {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
 }
 
-pub fn png_bytes(img: &image::RgbaImage) -> Result<Vec<u8>> {
-    let mut buf = Cursor::new(Vec::new());
-    img.write_to(&mut buf, image::ImageFormat::Png)?;
-    Ok(buf.into_inner())
+/// Largest icon accepted; bigger files are almost certainly not meant as icons.
+const MAX_ICON_SIDE: u32 = 4096;
+
+/// Decodes any PNG (palette, grey, 16-bit...) to 8-bit RGBA.
+pub fn decode_png(bytes: &[u8]) -> Result<Rgba> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().context("not a PNG image")?;
+    let (w, h) = (reader.info().width, reader.info().height);
+    if w > MAX_ICON_SIDE || h > MAX_ICON_SIDE {
+        anyhow::bail!("image is {w}x{h}; icons can be at most {MAX_ICON_SIDE}x{MAX_ICON_SIDE}");
+    }
+    let mut buf = vec![0; reader.output_buffer_size().context("image too large")?];
+    let frame = reader.next_frame(&mut buf).context("damaged PNG")?;
+    let data = &buf[..frame.buffer_size()];
+    let pixels = match frame.color_type {
+        png::ColorType::Rgba => data.to_vec(),
+        png::ColorType::Rgb => data
+            .chunks_exact(3)
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
+        png::ColorType::GrayscaleAlpha => data
+            .chunks_exact(2)
+            .flat_map(|p| [p[0], p[0], p[0], p[1]])
+            .collect(),
+        png::ColorType::Grayscale => data.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        // EXPAND turns palette images into RGB(A), so this can't happen.
+        png::ColorType::Indexed => anyhow::bail!("unsupported palette PNG"),
+    };
+    Ok(Rgba {
+        width: frame.width,
+        height: frame.height,
+        pixels,
+    })
+}
+
+pub fn load_png(path: &Path) -> Result<Rgba> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    decode_png(&bytes)
+}
+
+/// Scales to `size`x`size`. Upscaling repeats pixels (keeps pixel art sharp); downscaling
+/// averages the covered source pixels.
+pub fn resize(img: &Rgba, size: u32) -> Rgba {
+    let (sw, sh) = (img.width.max(1) as usize, img.height.max(1) as usize);
+    let n = size as usize;
+    let mut out = vec![0u8; n * n * 4];
+    for y in 0..n {
+        let (y0, y1) = (
+            y * sh / n,
+            ((y + 1) * sh).div_ceil(n).max(y * sh / n + 1).min(sh),
+        );
+        for x in 0..n {
+            let (x0, x1) = (
+                x * sw / n,
+                ((x + 1) * sw).div_ceil(n).max(x * sw / n + 1).min(sw),
+            );
+            let mut acc = [0u32; 4];
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let i = (sy * sw + sx) * 4;
+                    for (a, &p) in acc.iter_mut().zip(&img.pixels[i..i + 4]) {
+                        *a += p as u32;
+                    }
+                }
+            }
+            let count = ((y1 - y0) * (x1 - x0)) as u32;
+            let o = (y * n + x) * 4;
+            for (dst, a) in out[o..o + 4].iter_mut().zip(acc) {
+                *dst = (a / count) as u8;
+            }
+        }
+    }
+    Rgba {
+        width: size,
+        height: size,
+        pixels: out,
+    }
+}
+
+/// The icon (built-in key or `file:<name>`) as a `size`x`size` image.
+pub fn render(key: &str, size: u32) -> Result<Rgba> {
+    let img = match key.strip_prefix("file:") {
+        Some(name) => load_png(&paths::icons().join(name))?,
+        None => Rgba {
+            width: 16,
+            height: 16,
+            pixels: builtin_rgba(key),
+        },
+    };
+    Ok(resize(&img, size))
+}
+
+pub fn png_bytes(img: &Rgba) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, img.width, img.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&img.pixels)?;
+    writer.finish()?;
+    Ok(out)
 }
 
 #[cfg_attr(not(windows), allow(dead_code))] // used by the Windows shortcut code
@@ -282,7 +371,22 @@ mod tests {
         let len = u32::from_le_bytes(ico[14..18].try_into().unwrap()) as usize;
         assert_eq!(ico.len(), 22 + len);
         assert_eq!(&ico[22..26], b"\x89PNG");
-        let img = image::load_from_memory(&ico[22..]).unwrap();
-        assert_eq!((img.width(), img.height()), (256, 256));
+        let img = decode_png(&ico[22..]).unwrap();
+        assert_eq!((img.width, img.height), (256, 256));
+        // Nearest upscaling: each 16x16 source pixel becomes a 16x16 block.
+        assert_eq!(&img.pixels[..4], &img.pixels[15 * 4..16 * 4]);
+    }
+
+    #[test]
+    fn downscale_averages() {
+        let img = Rgba {
+            width: 2,
+            height: 2,
+            pixels: vec![
+                0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255,
+            ],
+        };
+        let small = resize(&img, 1);
+        assert_eq!(small.pixels, vec![127, 127, 127, 255]);
     }
 }

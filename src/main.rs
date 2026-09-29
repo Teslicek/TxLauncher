@@ -13,6 +13,7 @@ mod mojang;
 mod net;
 mod paths;
 mod shortcut;
+mod sysdialog;
 mod ui;
 mod util;
 mod validate;
@@ -20,7 +21,10 @@ mod validate;
 use anyhow::{Context, Result};
 
 fn main() {
+    // Two async workers are plenty: network, disk and hashing run on the blocking pool, which
+    // grows on demand and shrinks again after 10 s idle.
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()
         .expect("tokio runtime");
@@ -36,11 +40,10 @@ fn main() {
         if let Err(e) = runtime.block_on(launch_headless(&name, account.as_deref())) {
             let e = net::describe(&e);
             eprintln!("{e}");
-            rfd::MessageDialog::new()
-                .set_title(paths::APP_NAME)
-                .set_description(format!("Could not launch \"{name}\":\n\n{e}"))
-                .set_level(rfd::MessageLevel::Error)
-                .show();
+            sysdialog::error_box(
+                paths::APP_NAME,
+                &format!("Could not launch \"{name}\":\n\n{e}"),
+            );
             std::process::exit(1);
         }
         return;
@@ -50,7 +53,9 @@ fn main() {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(paths::APP_NAME)
             .with_inner_size([1000.0, 650.0])
-            .with_min_inner_size([700.0, 420.0]),
+            .with_min_inner_size([700.0, 420.0])
+            // Our own icon as raw pixels; without one eframe decodes its default PNG icon.
+            .with_icon(std::sync::Arc::new(window_icon())),
         ..Default::default()
     };
     let handle = runtime.handle().clone();
@@ -60,6 +65,23 @@ fn main() {
         Box::new(move |cc| Ok(Box::new(ui::App::new(cc, handle)))),
     ) {
         eprintln!("{e}");
+    }
+}
+
+/// The grass block as the window/taskbar icon.
+fn window_icon() -> eframe::egui::IconData {
+    let img = icon_art::resize(
+        &icon_art::Rgba {
+            width: 16,
+            height: 16,
+            pixels: icon_art::builtin_rgba("grass"),
+        },
+        64,
+    );
+    eframe::egui::IconData {
+        rgba: img.pixels,
+        width: img.width,
+        height: img.height,
     }
 }
 

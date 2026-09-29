@@ -123,23 +123,29 @@ pub struct App {
 
     pub cfg: Config,
     pub accounts: AccountStore,
-    pub instances: Vec<Instance>,
+    /// Shared so the UI can hold one while it edits the app (cloning is a refcount bump).
+    pub instances: Vec<Arc<Instance>>,
     pub selected: Option<String>,
     pub view: View,
     pub icons: icons::IconCache,
 
     pub manifest: Option<VersionManifest>,
     pub manifest_error: Option<String>,
+    manifest_pending: bool,
     pub fabric_loaders: HashMap<String, Res<Vec<LoaderInfo>>>,
     fabric_pending: HashSet<String>,
 
     pub javas: Vec<JavaInstall>,
     pub java_scanning: bool,
+    /// Set after the first scan so an empty result doesn't trigger another scan every frame.
+    pub java_scanned: bool,
     /// Physical RAM in MiB, for memory checks.
     pub total_ram: Option<u64>,
     pub java_installing: bool,
 
     pub sessions: Vec<Session>,
+    /// True while a Minecraft Log page is on screen; new log lines only redraw then.
+    log_visible: Arc<std::sync::atomic::AtomicBool>,
     next_run: u64,
 
     pub edit: edit::EditState,
@@ -148,14 +154,14 @@ pub struct App {
     pub login: LoginState,
     pub offline_name: String,
 
-    pub mods: HashMap<String, Vec<ModEntry>>,
+    pub mods: HashMap<String, Arc<Vec<ModEntry>>>,
     pub mods_loading: HashSet<String>,
     pub updates: HashMap<String, Vec<(ModEntry, Version)>>,
     pub update_busy: HashSet<String>,
 
     pub search_query: String,
     pub search_for: String,
-    pub search_results: Option<Res<SearchResponse>>,
+    pub search_results: Option<Res<Arc<SearchResponse>>>,
     pub search_generation: u64,
     pub search_offset: u32,
     pub installing: HashSet<String>,
@@ -180,18 +186,21 @@ impl App {
             cfg,
             accounts,
             selected: instances.first().map(|i| i.id.clone()),
-            instances,
+            instances: instances.into_iter().map(Arc::new).collect(),
             view: View::Instance,
             icons: icons::IconCache::default(),
             manifest: None,
             manifest_error: None,
+            manifest_pending: false,
             fabric_loaders: HashMap::new(),
             fabric_pending: HashSet::new(),
             javas: Vec::new(),
             java_scanning: false,
+            java_scanned: false,
             total_ram: crate::validate::total_memory_mb(),
             java_installing: false,
             sessions: Vec::new(),
+            log_visible: Arc::default(),
             next_run: 1,
             edit: edit::EditState::default(),
             dialog: None,
@@ -212,7 +221,6 @@ impl App {
         for w in warnings {
             app.toast(w, true);
         }
-        app.load_manifest();
         app
     }
 
@@ -234,9 +242,21 @@ impl App {
         });
     }
 
+    /// Fetches Mojang's version list. Only the New Instance dialog and Change Version need it,
+    /// so it isn't loaded at startup.
     pub fn load_manifest(&mut self) {
+        if self.manifest_pending {
+            return;
+        }
+        self.manifest_pending = true;
         self.manifest_error = None;
         self.spawn(async { Msg::Manifest(crate::mojang::manifest().await.map_err(err_str)) });
+    }
+
+    pub fn ensure_manifest(&mut self) {
+        if self.manifest.is_none() && self.manifest_error.is_none() {
+            self.load_manifest();
+        }
     }
 
     pub fn request_fabric_loaders(&mut self, game: &str) {
@@ -255,6 +275,7 @@ impl App {
             return;
         }
         self.java_scanning = true;
+        self.java_scanned = true;
         self.spawn(async { Msg::JavaScan(crate::java::scan().await) });
     }
 
@@ -281,7 +302,7 @@ impl App {
 
     pub fn reload_instances(&mut self) {
         let (instances, problems) = Instance::load_all_checked();
-        self.instances = instances;
+        self.instances = instances.into_iter().map(Arc::new).collect();
         for p in problems {
             self.toast(p, true);
         }
@@ -295,7 +316,7 @@ impl App {
         }
     }
 
-    pub fn instance(&self, id: &str) -> Option<&Instance> {
+    pub fn instance(&self, id: &str) -> Option<&Arc<Instance>> {
         self.instances.iter().find(|i| i.id == id)
     }
 
@@ -312,6 +333,7 @@ impl App {
         let Some(inst) = self.instances.iter_mut().find(|i| i.id == id) else {
             return;
         };
+        let inst = Arc::make_mut(inst);
         f(&mut inst.cfg);
         if let Err(e) = inst.save() {
             let msg = format!("{e:#}");
@@ -385,6 +407,15 @@ impl App {
             error: None,
         };
         let (progress, log) = (session.progress.clone(), session.log.clone());
+        // Redraw when output arrives; egui merges these requests, so a chatty game costs
+        // at most ~10 redraws a second and an idle one none.
+        let (repaint, visible) = (self.ctx.clone(), self.log_visible.clone());
+        log.on_change(move || {
+            if visible.load(std::sync::atomic::Ordering::Relaxed) {
+                repaint.request_repaint_after(Duration::from_millis(100));
+            }
+        });
+        self.forget_old_sessions(id);
         self.sessions.push(session);
         if self.selected.as_deref() == Some(id) {
             self.edit.log_run = Some(run);
@@ -423,12 +454,27 @@ impl App {
                     format!("Launch failed: {}", crate::net::describe(e)),
                     launch::Level::Error,
                 );
+                log.flush();
             }
             Msg::Exited {
                 run,
                 result: result.map_err(err_str),
             }
         });
+    }
+
+    /// Keeps the two most recent finished runs of an instance in memory; older logs stay on disk.
+    fn forget_old_sessions(&mut self, id: &str) {
+        let mut finished = 0;
+        let mut keep = vec![true; self.sessions.len()];
+        for (i, s) in self.sessions.iter().enumerate().rev() {
+            if s.inst == id && !s.running {
+                finished += 1;
+                keep[i] = finished <= 2;
+            }
+        }
+        let mut it = keep.into_iter();
+        self.sessions.retain(|_| it.next().unwrap_or(true));
     }
 
     pub fn kill(&mut self, run: u64) {
@@ -442,8 +488,14 @@ impl App {
 
     fn handle(&mut self, msg: Msg, ctx: &egui::Context) {
         match msg {
-            Msg::Manifest(Ok(m)) => self.manifest = Some(m),
-            Msg::Manifest(Err(e)) => self.manifest_error = Some(e),
+            Msg::Manifest(Ok(m)) => {
+                self.manifest_pending = false;
+                self.manifest = Some(m);
+            }
+            Msg::Manifest(Err(e)) => {
+                self.manifest_pending = false;
+                self.manifest_error = Some(e);
+            }
             Msg::FabricLoaders { game, result } => {
                 self.fabric_pending.remove(&game);
                 if let Ok(list) = &result {
@@ -481,7 +533,7 @@ impl App {
             }
             Msg::DeviceCode(Ok(code)) => {
                 ctx.copy_text(code.user_code.clone());
-                let _ = open::that_detached(&code.verification_uri);
+                crate::util::open_url(&code.verification_uri);
                 let client_id = self.cfg.msa_client_id.clone();
                 let c = code.clone();
                 self.spawn(async move {
@@ -516,12 +568,12 @@ impl App {
             }
             Msg::Search { generation, result } => {
                 if generation == self.search_generation {
-                    self.search_results = Some(result);
+                    self.search_results = Some(result.map(Arc::new));
                 }
             }
             Msg::ModList { inst, mods } => {
                 self.mods_loading.remove(&inst);
-                self.mods.insert(inst, mods);
+                self.mods.insert(inst, Arc::new(mods));
             }
             Msg::ModsInstalled {
                 inst,
@@ -620,6 +672,7 @@ impl App {
         w.inactive.bg_stroke = egui::Stroke::NONE;
         ui.horizontal(|ui| {
             if ui.button("➕  Add Instance").clicked() {
+                self.ensure_manifest();
                 self.dialog = Some(dialogs::Dialog::new_instance(self));
             }
             ui.separator();
@@ -988,12 +1041,18 @@ impl eframe::App for App {
         while let Ok(msg) = self.rx.try_recv() {
             self.handle(msg, ctx);
         }
-        if self.sessions.iter().any(|s| s.running) {
+        // Only a launch that is still preparing (progress bar) needs timed redraws; running
+        // games trigger redraws through their log output.
+        if self.sessions.iter().any(|s| s.running && s.pid.is_none()) {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.log_visible.store(
+            self.view == View::Instance && self.edit.page == EditPage::Log,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let ctx = ui.ctx().clone();
         egui::Panel::top("toolbar")
             .frame(

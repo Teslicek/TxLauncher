@@ -4,7 +4,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{HashMap, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::accounts::Account;
@@ -33,16 +34,26 @@ const MAX_LOG_LINES: usize = 50_000;
 #[derive(Default)]
 pub struct LogBuffer {
     pub lines: Mutex<VecDeque<LogLine>>,
-    file: Mutex<Option<std::fs::File>>,
-    /// Bumped on every push so the UI knows when to scroll.
-    pub version: std::sync::atomic::AtomicU64,
+    file: Mutex<Option<std::io::BufWriter<std::fs::File>>>,
+    /// Bumped on every push so the UI knows the log changed.
+    pub version: AtomicU64,
+    /// Lines dropped from the front once the buffer is full; `dropped + index` is a stable line number.
+    pub dropped: AtomicU64,
+    /// Called after new lines arrive (the UI uses it to schedule a redraw).
+    notify: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl LogBuffer {
     pub fn with_file(path: &Path) -> Self {
         let buf = Self::default();
-        *buf.file.lock().unwrap() = std::fs::File::create(path).ok();
+        *buf.file.lock().unwrap() = std::fs::File::create(path)
+            .ok()
+            .map(|f| std::io::BufWriter::with_capacity(32 * 1024, f));
         buf
+    }
+
+    pub fn on_change(&self, f: impl Fn() + Send + Sync + 'static) {
+        let _ = self.notify.set(Box::new(f));
     }
 
     pub fn push(&self, text: impl Into<String>, level: Level) {
@@ -50,17 +61,29 @@ impl LogBuffer {
         if let Some(f) = self.file.lock().unwrap().as_mut() {
             let _ = writeln!(f, "{text}");
         }
-        let mut lines = self.lines.lock().unwrap();
-        if lines.len() >= MAX_LOG_LINES {
-            lines.pop_front();
+        {
+            let mut lines = self.lines.lock().unwrap();
+            if lines.len() >= MAX_LOG_LINES {
+                lines.pop_front();
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            lines.push_back(LogLine { text, level });
         }
-        lines.push_back(LogLine { text, level });
-        self.version
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.version.fetch_add(1, Ordering::Relaxed);
+        if let Some(f) = self.notify.get() {
+            f();
+        }
     }
 
     pub fn launcher(&self, text: impl Into<String>) {
         self.push(text, Level::Launcher);
+    }
+
+    /// Writes buffered output to disk; called when the game exits.
+    pub fn flush(&self) {
+        if let Some(f) = self.file.lock().unwrap().as_mut() {
+            let _ = f.flush();
+        }
     }
 }
 
@@ -113,7 +136,7 @@ pub async fn prepare(
 ) -> Result<Prepared> {
     // Each run gets its own natives folder so a second copy of the instance can start while the
     // first one still has its DLLs loaded.
-    let run_tag = format!("{}-{}", account.name, chrono::Utc::now().timestamp_millis());
+    let run_tag = format!("{}-{}", account.name, util::unix_millis());
 
     // Settings the user typed are checked before anything is downloaded.
     let min = inst.cfg.min_memory_mb.unwrap_or(cfg.min_memory_mb);
@@ -583,6 +606,7 @@ pub async fn run(
     let _ = tokio::join!(t1, t2);
     let code = status.code().unwrap_or(-1);
     log.launcher(format!("Game exited with code {code}"));
+    log.flush();
     let diagnosis = if code != 0 {
         let lines: Vec<String> = tail.lock().unwrap().iter().cloned().collect();
         validate::diagnose(&lines)

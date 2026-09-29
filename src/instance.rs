@@ -20,7 +20,7 @@ impl Loader {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct InstanceConfig {
     pub name: String,
