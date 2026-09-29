@@ -1,6 +1,6 @@
 //! Colours from Prism Launcher's "Dark" theme (launcher/ui/themes/DarkTheme.cpp).
 
-use eframe::egui::{self, Color32, CornerRadius, Stroke};
+use egui::{self, Color32, CornerRadius, Stroke};
 
 pub const WINDOW: Color32 = Color32::from_rgb(49, 49, 49);
 pub const BASE: Color32 = Color32::from_rgb(34, 34, 34);

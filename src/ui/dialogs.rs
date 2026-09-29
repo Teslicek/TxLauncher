@@ -1,6 +1,6 @@
 //! Modal dialogs: new instance, change group, rename, copy, delete, icon picker, launch progress.
 
-use eframe::egui::{self, Color32, RichText};
+use egui::{self, Color32, RichText};
 
 use super::{App, icons, theme};
 use crate::fabric::LoaderInfo;

@@ -1,7 +1,7 @@
 //! "Download mods": Modrinth search with icons, sorting and categories, a detail panel for picking
 //! a version (with its changelog and optional dependencies), and a queue installed in one go.
 
-use eframe::egui::{self, Color32, RichText};
+use egui::{self, Color32, RichText};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 

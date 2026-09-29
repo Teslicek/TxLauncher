@@ -1,7 +1,7 @@
 //! Launcher settings window with Launcher, Java and Accounts pages.
 
 use anyhow::Context as _;
-use eframe::egui::{self, RichText};
+use egui::{self, RichText};
 
 use super::dialogs::table_row;
 use super::{App, LoginState, Msg, View, err_str, theme};

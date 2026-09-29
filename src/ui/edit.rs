@@ -1,7 +1,7 @@
 //! The selected instance, shown in the main window: a header with the launch controls and the
 //! running copies, then Prism's page list (Version, Mods, logs, Settings) and the page itself.
 
-use eframe::egui::{self, Color32, RichText};
+use egui::{self, Color32, RichText};
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::PathBuf;

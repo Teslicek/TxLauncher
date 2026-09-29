@@ -8,7 +8,7 @@ mod icons;
 mod settings;
 mod theme;
 
-use eframe::egui::{self, Color32, RichText};
+use egui::{self, Color32, RichText};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -190,8 +190,8 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        theme::apply(&cc.egui_ctx);
+    pub fn new(ctx: &egui::Context) -> Self {
+        theme::apply(ctx);
         let (tx, rx) = channel();
         let (instances, mut warnings) = Instance::load_all_checked();
         let (cfg, cfg_warning) = Config::load_checked();
@@ -201,7 +201,7 @@ impl App {
         let mut app = Self {
             tx,
             rx,
-            ctx: cc.egui_ctx.clone(),
+            ctx: ctx.clone(),
             cfg,
             accounts,
             selected: instances.first().map(|i| i.id.clone()),
@@ -1273,8 +1273,9 @@ fn instance_menu(ui: &mut egui::Ui, accounts: &AccountStore) -> Option<Action> {
     picked
 }
 
-impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+/// Called by the window for every frame: first `logic`, then `ui`.
+impl App {
+    pub fn logic(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             self.handle(msg, ctx);
         }
@@ -1285,7 +1286,7 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
         self.log_visible.store(
             self.view == View::Instance && self.edit.page == EditPage::Log,
             std::sync::atomic::Ordering::Relaxed,

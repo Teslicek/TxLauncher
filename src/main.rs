@@ -19,6 +19,7 @@ mod sysdialog;
 mod ui;
 mod util;
 mod validate;
+mod window;
 mod zipread;
 
 use anyhow::{Context, Result};
@@ -44,38 +45,28 @@ fn main() {
         return;
     }
 
-    let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title(paths::APP_NAME)
-            .with_inner_size([1000.0, 650.0])
-            .with_min_inner_size([700.0, 420.0])
-            // Our own icon as raw pixels; without one eframe decodes its default PNG icon.
-            .with_icon(std::sync::Arc::new(window_icon())),
-        ..Default::default()
+    let options = window::Options {
+        title: paths::APP_NAME,
+        size: [1000.0, 650.0],
+        min_size: [700.0, 420.0],
+        // The grass block as the window/taskbar icon.
+        icon: icon_art::resize(
+            &icon_art::Rgba {
+                width: 16,
+                height: 16,
+                pixels: icon_art::builtin_rgba("grass"),
+            },
+            64,
+        ),
     };
-    if let Err(e) = eframe::run_native(
-        paths::APP_NAME,
-        options,
-        Box::new(move |cc| Ok(Box::new(ui::App::new(cc)))),
-    ) {
+    if let Err(e) = window::run(options) {
+        let e = format!("{e:#}");
         eprintln!("{e}");
-    }
-}
-
-/// The grass block as the window/taskbar icon.
-fn window_icon() -> eframe::egui::IconData {
-    let img = icon_art::resize(
-        &icon_art::Rgba {
-            width: 16,
-            height: 16,
-            pixels: icon_art::builtin_rgba("grass"),
-        },
-        64,
-    );
-    eframe::egui::IconData {
-        rgba: img.pixels,
-        width: img.width,
-        height: img.height,
+        sysdialog::error_box(
+            paths::APP_NAME,
+            &format!("The launcher window could not open:\n\n{e}"),
+        );
+        std::process::exit(1);
     }
 }
 

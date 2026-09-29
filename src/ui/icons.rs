@@ -1,6 +1,6 @@
 //! Instance icons: 16x16 pixel-art blocks drawn in code, plus user PNGs from the icons folder.
 
-use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions};
+use egui::{self, Color32, ColorImage, TextureHandle, TextureOptions};
 use std::collections::HashMap;
 
 use crate::paths;
