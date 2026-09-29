@@ -334,3 +334,122 @@ mod bench {
         eprintln!("256 MiB: hardware {hw:?}, plain {sw:?}");
     }
 }
+
+/// Speed of the hot paths: SHA-1 (file checks), unzipping (mod jars), JSON (version files).
+/// Compare build settings with: cargo test --release hot_paths -- --ignored --nocapture
+#[cfg(test)]
+mod speed {
+    use std::io::Write;
+    use std::time::Instant;
+
+    fn time(name: &str, bytes: usize, f: impl Fn()) {
+        f();
+        let t = Instant::now();
+        for _ in 0..3 {
+            f();
+        }
+        let s = t.elapsed().as_secs_f64() / 3.0;
+        println!("{name:8} {:7.0} MB/s", bytes as f64 / s / 1e6);
+    }
+
+    #[test]
+    #[ignore]
+    fn hot_paths() {
+        let data: Vec<u8> = (0..256u32 << 20 >> 2)
+            .flat_map(|i| (i.wrapping_mul(2654435761) >> 7).to_le_bytes())
+            .collect();
+        time("sha1", data.len(), || {
+            std::hint::black_box(super::sha1(&data));
+        });
+        // CPUs without SHA instructions (most Intel desktop chips before 2021) take this path.
+        time("sha1-sw", data.len(), || {
+            let mut s = super::Sha1::new();
+            #[cfg(target_arch = "x86_64")]
+            {
+                s.hw = false;
+            }
+            s.update(&data);
+            std::hint::black_box(s.finish());
+        });
+
+        // A jar-like zip: many small, compressible class files.
+        let dir = std::env::temp_dir().join(format!("tx-bench-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bench.zip");
+        let text: Vec<u8> = (0..4096)
+            .flat_map(|i| format!("class{} extends Object {{}}\n", i % 97).into_bytes())
+            .collect();
+        let files = 2000;
+        {
+            let mut w = std::fs::File::create(&path).unwrap();
+            let mut central = Vec::new();
+            let mut off = 0u32;
+            for i in 0..files {
+                let name = format!("pkg/C{i}.class");
+                let mut enc =
+                    flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+                enc.write_all(&text).unwrap();
+                let comp = enc.finish().unwrap();
+                let crc = {
+                    let mut c = flate2::Crc::new();
+                    c.update(&text);
+                    c.sum()
+                };
+                let mut h = vec![];
+                h.extend(0x04034b50u32.to_le_bytes());
+                h.extend([20, 0, 0, 0, 8, 0, 0, 0, 0, 0]);
+                h.extend(crc.to_le_bytes());
+                h.extend((comp.len() as u32).to_le_bytes());
+                h.extend((text.len() as u32).to_le_bytes());
+                h.extend((name.len() as u16).to_le_bytes());
+                h.extend([0, 0]);
+                h.extend(name.as_bytes());
+                w.write_all(&h).unwrap();
+                w.write_all(&comp).unwrap();
+                let mut c = vec![];
+                c.extend(0x02014b50u32.to_le_bytes());
+                c.extend([20, 0, 20, 0, 0, 0, 8, 0, 0, 0, 0, 0]);
+                c.extend(crc.to_le_bytes());
+                c.extend((comp.len() as u32).to_le_bytes());
+                c.extend((text.len() as u32).to_le_bytes());
+                c.extend((name.len() as u16).to_le_bytes());
+                c.extend([0u8; 12]);
+                c.extend(off.to_le_bytes());
+                c.extend(name.as_bytes());
+                central.extend(c);
+                off += (h.len() + comp.len()) as u32;
+            }
+            w.write_all(&central).unwrap();
+            let mut e = vec![];
+            e.extend(0x06054b50u32.to_le_bytes());
+            e.extend([0u8; 4]);
+            e.extend((files as u16).to_le_bytes());
+            e.extend((files as u16).to_le_bytes());
+            e.extend((central.len() as u32).to_le_bytes());
+            e.extend(off.to_le_bytes());
+            e.extend([0, 0]);
+            w.write_all(&e).unwrap();
+        }
+        time("unzip", files * text.len(), || {
+            let mut z = crate::zipread::Zip::open(&path).unwrap();
+            for i in 0..z.entries.len() {
+                z.extract(i, &mut std::io::sink(), u64::MAX).unwrap();
+            }
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let json = serde_json::json!({
+            "objects": (0..20000).map(|i| (format!("minecraft/sounds/x{i}.ogg"),
+                serde_json::json!({"hash": format!("{:040x}", i), "size": i})))
+                .collect::<serde_json::Map<_, _>>()
+        })
+        .to_string();
+        time("json", json.len(), || {
+            let v: std::collections::HashMap<
+                String,
+                std::collections::HashMap<String, serde_json::Value>,
+            > = serde_json::from_str(&json).unwrap();
+            std::hint::black_box(v);
+        });
+    }
+}

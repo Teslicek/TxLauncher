@@ -219,12 +219,12 @@ mod tests {
     /// the PC's fonts. Rerun tools/subset-icons.py after adding one.
     #[test]
     fn icon_subsets_cover_the_ui() {
-        let faces: Vec<skrifa::FontRef> = ICONS
+        use ab_glyph::Font;
+        let faces: Vec<ab_glyph::FontRef> = ICONS
             .iter()
-            .map(|(_, b, _)| skrifa::FontRef::new(b).unwrap())
+            .map(|(_, b, _)| ab_glyph::FontRef::try_from_slice(b).unwrap())
             .collect();
-        use skrifa::MetadataProvider;
-        let covered = |c: char| faces.iter().any(|f| f.charmap().map(c).is_some());
+        let covered = |c: char| faces.iter().any(|f| f.glyph_id(c).0 != 0);
         let mut missing = Vec::new();
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut stack = vec![src];

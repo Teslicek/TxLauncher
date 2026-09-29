@@ -58,7 +58,7 @@ pub fn apply(ctx: &egui::Context) {
     }
     ctx.set_visuals_of(egui::Theme::Dark, v);
     ctx.set_theme(egui::ThemePreference::Dark);
-    ctx.global_style_mut(|s| {
+    ctx.style_mut(|s| {
         s.spacing.item_spacing = egui::vec2(6.0, 5.0);
         s.spacing.button_padding = egui::vec2(8.0, 4.0);
     });

@@ -186,9 +186,12 @@ impl Runner {
         let mut raw_input = gl.state.take_egui_input(&gl.window);
         #[cfg(debug_assertions)]
         test_drop(&mut raw_input);
-        let output = self.ctx.run_ui(raw_input, |ui| {
-            app.logic(ui.ctx());
-            app.ui(ui);
+        let output = self.ctx.run(raw_input, |ctx| {
+            app.logic(ctx);
+            // A frameless root panel, so the UI can place its own panels inside it.
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| app.ui(ui));
         });
         let close = output
             .viewport_output

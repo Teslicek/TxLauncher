@@ -1323,22 +1323,22 @@ impl App {
             std::sync::atomic::Ordering::Relaxed,
         );
         let ctx = ui.ctx().clone();
-        egui::Panel::top("toolbar")
+        egui::TopBottomPanel::top("toolbar")
             .frame(
                 egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(8, 6)),
             )
-            .show(ui, |ui| self.toolbar(ui));
-        egui::Panel::left("instances")
+            .show_inside(ui, |ui| self.toolbar(ui));
+        egui::SidePanel::left("instances")
             .resizable(true)
-            .default_size(240.0)
-            .size_range(180.0..=420.0)
+            .default_width(240.0)
+            .width_range(180.0..=420.0)
             .frame(
                 egui::Frame::new()
                     .fill(theme::BASE)
                     .inner_margin(egui::Margin::same(4)),
             )
-            .show(ui, |ui| self.instance_list(ui));
-        egui::CentralPanel::default().show(ui, |ui| match self.view {
+            .show_inside(ui, |ui| self.instance_list(ui));
+        egui::CentralPanel::default().show_inside(ui, |ui| match self.view {
             View::Settings(page) => settings::show(self, ui, page),
             View::Instance => edit::show(self, ui),
         });

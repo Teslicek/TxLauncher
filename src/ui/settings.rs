@@ -43,15 +43,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, page: SettingsPage) {
         });
     });
     ui.add_space(4.0);
-    egui::Panel::left("settings_pages")
-        .exact_size(160.0)
+    egui::SidePanel::left("settings_pages")
+        .exact_width(160.0)
         .frame(
             egui::Frame::new()
                 .fill(theme::BASE)
                 .stroke(egui::Stroke::new(1.0, theme::BORDER))
                 .inner_margin(4),
         )
-        .show(ui, |ui| {
+        .show_inside(ui, |ui| {
             for (p, label) in PAGES {
                 if table_row(ui, page == *p, &[label], &[150.0]).clicked() {
                     app.view = View::Settings(*p);
@@ -66,7 +66,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, page: SettingsPage) {
             left: 10,
             ..Default::default()
         }))
-        .show(ui, |ui| match page {
+        .show_inside(ui, |ui| match page {
             SettingsPage::Launcher => launcher_page(app, ui),
             SettingsPage::Java => java_page(app, ui),
             SettingsPage::Accounts => accounts_page(app, ui),
@@ -189,9 +189,9 @@ fn java_page(app: &mut App, ui: &mut egui::Ui) {
     );
     let mut rescan = false;
     let mut download = None;
-    egui::Panel::right("java_buttons")
-        .exact_size(160.0)
-        .show(ui, |ui| {
+    egui::SidePanel::right("java_buttons")
+        .exact_width(160.0)
+        .show_inside(ui, |ui| {
             rescan = side_button(ui, "Rescan", !app.java_scanning);
             if side_button(ui, "Open Java folder", true) {
                 util::open_path(&paths::java());
@@ -220,7 +220,7 @@ fn java_page(app: &mut App, ui: &mut egui::Ui) {
         });
     egui::CentralPanel::default()
         .frame(egui::Frame::new())
-        .show(ui, |ui| {
+        .show_inside(ui, |ui| {
             egui::Frame::new()
                 .fill(theme::BASE)
                 .stroke(egui::Stroke::new(1.0, theme::BORDER))
@@ -275,9 +275,9 @@ fn accounts_page(app: &mut App, ui: &mut egui::Ui) {
     title(ui, "Accounts");
     let selected_uuid = app.accounts.selected().map(|a| a.uuid.clone());
     let mut action = None;
-    egui::Panel::right("account_buttons")
-        .exact_size(170.0)
-        .show(ui, |ui| {
+    egui::SidePanel::right("account_buttons")
+        .exact_width(170.0)
+        .show_inside(ui, |ui| {
             if side_button(ui, "Add Microsoft", matches!(app.login, LoginState::Idle)) {
                 action = Some("ms");
             }
@@ -313,7 +313,7 @@ fn accounts_page(app: &mut App, ui: &mut egui::Ui) {
                 action = Some("remove");
             }
         });
-    egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
+    egui::CentralPanel::default().frame(egui::Frame::new()).show_inside(ui, |ui| {
         let widths = [30.0, 30.0, 200.0, 110.0, 300.0];
         let list = app.accounts.accounts.clone();
         let heads: Vec<_> = list.iter().map(|a| app.head(a)).collect();

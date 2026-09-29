@@ -355,13 +355,13 @@ pub fn page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
     }
     if app.browse.detail.is_some() {
         let width = (ui.available_width() * 0.42).clamp(260.0, 380.0);
-        egui::Panel::right("mod_detail")
-            .exact_size(width)
-            .show(ui, |ui| detail_panel(app, ui));
+        egui::SidePanel::right("mod_detail")
+            .exact_width(width)
+            .show_inside(ui, |ui| detail_panel(app, ui));
     }
     egui::CentralPanel::default()
         .frame(egui::Frame::new())
-        .show(ui, |ui| results_list(app, ui, inst));
+        .show_inside(ui, |ui| results_list(app, ui, inst));
 }
 
 fn capitalize(s: &str) -> String {
@@ -739,7 +739,7 @@ fn plain_markdown(md: &str) -> String {
 fn queue_bar(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
     let mut remove = None;
     let mut install = false;
-    egui::Panel::bottom("mod_queue").show(ui, |ui| {
+    egui::TopBottomPanel::bottom("mod_queue").show_inside(ui, |ui| {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             let b = &app.browse;

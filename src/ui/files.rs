@@ -263,9 +263,9 @@ pub fn page(app: &mut App, ui: &mut egui::Ui, inst: &Instance, kind: Kind) {
     let worlds = kind == Kind::Worlds;
     let mut action = None;
 
-    egui::Panel::right("file_buttons")
-        .exact_size(170.0)
-        .show(ui, |ui| {
+    egui::SidePanel::right("file_buttons")
+        .exact_width(170.0)
+        .show_inside(ui, |ui| {
             let some = !selected.is_empty();
             let mut buttons = vec![("Add file...", "add", true)];
             if worlds {
@@ -298,7 +298,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui, inst: &Instance, kind: Kind) {
 
     egui::CentralPanel::default()
         .frame(egui::Frame::new())
-        .show(ui, |ui| {
+        .show_inside(ui, |ui| {
             let edit = &mut app.edit;
             ui.horizontal(|ui| {
                 ui.label("Filter:");

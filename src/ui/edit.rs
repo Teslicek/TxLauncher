@@ -151,15 +151,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     header(app, ui, &inst);
     ui.add_space(4.0);
 
-    egui::Panel::left("pages")
-        .exact_size(160.0)
+    egui::SidePanel::left("pages")
+        .exact_width(160.0)
         .frame(
             egui::Frame::new()
                 .fill(theme::BASE)
                 .stroke(egui::Stroke::new(1.0, theme::BORDER))
                 .inner_margin(4),
         )
-        .show(ui, |ui| {
+        .show_inside(ui, |ui| {
             let fabric = matches!(inst.cfg.loader, Loader::Fabric { .. });
             for (page, label) in PAGES {
                 if *page == EditPage::Mods && !fabric {
@@ -188,7 +188,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             left: 10,
             ..Default::default()
         }))
-        .show(ui, |ui| match app.edit.page {
+        .show_inside(ui, |ui| match app.edit.page {
             EditPage::Version => version_page(app, ui, &inst),
             EditPage::Mods => mods_page(app, ui, &inst),
             EditPage::Log => log_page(app, ui, &inst),
@@ -356,9 +356,9 @@ fn version_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
     page_title(ui, "Version");
     let running = app.running_count(&inst.id) > 0;
     let mut action = None;
-    egui::Panel::right("version_buttons")
-        .exact_size(170.0)
-        .show(ui, |ui| {
+    egui::SidePanel::right("version_buttons")
+        .exact_width(170.0)
+        .show_inside(ui, |ui| {
             let fabric = matches!(inst.cfg.loader, Loader::Fabric { .. });
             if side_button(ui, "Change Version...", !running) {
                 action = Some("change");
@@ -379,7 +379,7 @@ fn version_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
         });
     egui::CentralPanel::default()
         .frame(egui::Frame::new())
-        .show(ui, |ui| {
+        .show_inside(ui, |ui| {
             egui::Frame::new()
                 .fill(theme::BASE)
                 .stroke(egui::Stroke::new(1.0, theme::BORDER))
@@ -588,9 +588,9 @@ fn mods_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
 
     let mut action = None;
     let mut toggle_error = None;
-    egui::Panel::right("mod_buttons")
-        .exact_size(170.0)
-        .show(ui, |ui| {
+    egui::SidePanel::right("mod_buttons")
+        .exact_width(170.0)
+        .show_inside(ui, |ui| {
             for (label, key, enabled) in [
                 ("Download mods", "download", true),
                 ("Add file", "add", true),
@@ -619,7 +619,7 @@ fn mods_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
 
     egui::CentralPanel::default()
         .frame(egui::Frame::new())
-        .show(ui, |ui| {
+        .show_inside(ui, |ui| {
             if let Some(updates) = app.updates.get(&inst.id).filter(|u| !u.is_empty()).cloned() {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.set_width(ui.available_width());

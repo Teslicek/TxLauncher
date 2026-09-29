@@ -6,9 +6,9 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.104"
 # No default_fonts: text uses the system fonts, icons come from assets/fonts (src/fonts.rs).
-egui = { version = "0.35.0", default-features = false }
-egui_glow = { version = "0.35.0", default-features = false }
-glow = "0.17"
+egui = { version = "0.33.3", default-features = false }
+egui_glow = { version = "0.33.3", default-features = false }
+glow = "0.16"
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
 # Modrinth serves project icons as PNG, WebP or GIF.
@@ -20,7 +20,7 @@ serde_json = "1.0.151"
 
 [dev-dependencies]
 # Already part of egui; the tests use it to check the icon fonts.
-skrifa = "0.42"
+ab_glyph = "0.2"
 
 [profile.release]
 opt-level = 3
@@ -34,7 +34,7 @@ strip = true
 opt-level = 2
 
 [target.'cfg(windows)'.dependencies]
-egui-winit = { version = "0.35.0", default-features = false }
+egui-winit = { version = "0.33.3", default-features = false }
 glutin = { version = "0.32.3", default-features = false, features = ["wgl"] }
 glutin-winit = { version = "0.5.0", default-features = false, features = ["wgl"] }
 windows-sys = { version = "0.61", features = [
@@ -53,7 +53,7 @@ windows-sys = { version = "0.61", features = [
 
 # Linux is only used for development and tests.
 [target.'cfg(not(windows))'.dependencies]
-egui-winit = { version = "0.35.0", default-features = false, features = ["x11"] }
+egui-winit = { version = "0.33.3", default-features = false, features = ["x11"] }
 glutin = { version = "0.32.3", default-features = false, features = ["egl", "glx", "x11"] }
 glutin-winit = { version = "0.5.0", default-features = false, features = ["egl", "glx", "x11"] }
 ureq = { version = "3.4", default-features = false, features = ["gzip", "rustls"] }
