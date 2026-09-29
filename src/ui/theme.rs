@@ -61,6 +61,12 @@ pub fn apply(ctx: &egui::Context) {
     ctx.style_mut(|s| {
         s.spacing.item_spacing = egui::vec2(6.0, 5.0);
         s.spacing.button_padding = egui::vec2(8.0, 4.0);
+        // No animations: menus, popups and groups open and close instantly, and scrolling to
+        // an item jumps there.
+        s.animation_time = 0.0;
+        s.scroll_animation = egui::style::ScrollAnimation::none();
+        // Tooltips show as soon as the mouse stops on something.
+        s.interaction.tooltip_delay = 0.0;
     });
 }
 

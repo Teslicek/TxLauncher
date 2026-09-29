@@ -182,8 +182,9 @@ impl Runner {
             return;
         };
         self.next_paint = None;
-        #[allow(unused_mut)]
         let mut raw_input = gl.state.take_egui_input(&gl.window);
+        let line = self.ctx.options(|o| o.input_options.line_scroll_speed);
+        unsmooth_wheel(&mut raw_input, line);
         #[cfg(debug_assertions)]
         test_drop(&mut raw_input);
         let output = self.ctx.run(raw_input, |ctx| {
@@ -328,6 +329,42 @@ impl ApplicationHandler<Repaint> for Runner {
     }
 }
 
+/// egui spreads each mouse-wheel notch over ~0.1 s, but applies small precise steps (under
+/// 8 points, what touchpads send) at once. Each notch becomes such steps, all in this frame,
+/// so lists move the moment the wheel turns.
+fn unsmooth_wheel(raw: &mut egui::RawInput, line_scroll_speed: f32) {
+    use egui::{Event, MouseWheelUnit};
+    let page = raw.screen_rect.map_or(600.0, |r| r.height());
+    let mut events = Vec::with_capacity(raw.events.len());
+    for e in raw.events.drain(..) {
+        let Event::MouseWheel {
+            unit,
+            delta,
+            modifiers,
+        } = e
+        else {
+            events.push(e);
+            continue;
+        };
+        let points = match unit {
+            MouseWheelUnit::Point => delta,
+            MouseWheelUnit::Line => delta * line_scroll_speed,
+            MouseWheelUnit::Page => delta * page,
+        };
+        let steps = (points.x.abs().max(points.y.abs()) / 7.5)
+            .ceil()
+            .clamp(1.0, 1000.0);
+        for _ in 0..steps as usize {
+            events.push(Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: points / steps,
+                modifiers,
+            });
+        }
+    }
+    raw.events = events;
+}
+
 /// Debug builds: simulate Explorer drag and drop for UI tests. `TXLAUNCHER_TEST_DROP` names a
 /// file; while `<file>.hover` exists the window shows files hovering, and when `<file>` appears
 /// its lines are dropped as paths (the file is then removed).
@@ -431,4 +468,37 @@ mod clipboard {
 
     #[cfg(not(windows))]
     pub fn set(_: &str) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Scroll that egui applies in the first frame after one wheel notch (3 lines).
+    fn first_frame_scroll(unsmooth: bool) -> f32 {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput {
+            events: vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, -3.0),
+                modifiers: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let line = ctx.options(|o| o.input_options.line_scroll_speed);
+        if unsmooth {
+            unsmooth_wheel(&mut raw, line);
+        }
+        let mut got = 0.0;
+        let _ = ctx.run(raw, |ctx| got = ctx.input(|i| i.smooth_scroll_delta.y));
+        got
+    }
+
+    #[test]
+    fn wheel_scrolls_at_once() {
+        let line = egui::Context::default().options(|o| o.input_options.line_scroll_speed);
+        assert_eq!(first_frame_scroll(true), -3.0 * line);
+        // egui on its own applies only part of it in the first frame.
+        assert!(first_frame_scroll(false).abs() < 3.0 * line);
+    }
 }
