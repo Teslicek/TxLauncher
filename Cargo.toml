@@ -7,6 +7,8 @@ edition = "2024"
 anyhow = "1.0.104"
 eframe = { version = "0.35.0", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
+# Already built for eframe; enabled here only for the WebP/GIF icons Modrinth serves.
+image = { version = "0.25", default-features = false, features = ["png", "webp", "gif"] }
 md-5 = "0.11.0"
 png = "0.18"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -30,6 +32,7 @@ opt-level = 2
 # Windows' own TLS (SChannel) and certificate store.
 ureq = { version = "3.4", default-features = false, features = ["gzip", "native-tls-no-default"] }
 windows-sys = { version = "0.61", features = [
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_Input_KeyboardAndMouse",

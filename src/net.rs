@@ -117,6 +117,10 @@ pub enum Body {
     Empty,
     Json(serde_json::Value),
     Form(Vec<(&'static str, String)>),
+    Raw {
+        content_type: String,
+        bytes: Vec<u8>,
+    },
 }
 
 pub struct Response {
@@ -152,7 +156,48 @@ impl Response {
     }
 }
 
+/// True for errors from reusing a pooled connection the server had already closed.
+fn stale_connection(e: &ureq::Error) -> bool {
+    match e {
+        ureq::Error::Io(io) => {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+            ) || io.to_string().contains("Peer disconnected")
+        }
+        _ => false,
+    }
+}
+
 fn send_blocking(post: bool, url: &str, bearer: Option<&str>, body: Body) -> Result<Response> {
+    // GETs are retried when a kept-alive connection turns out to be closed; the pool can hold
+    // several of those after a pause, so up to three tries. POSTs are sent once.
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match send_once(post, url, bearer, &body) {
+            Err(e) if !post && tries < 3 && stale_connection(&e) => continue,
+            Err(e) => return Err(HttpError::from_ureq(url, e).into()),
+            Ok((status, body)) => {
+                return Ok(Response {
+                    status,
+                    body,
+                    url: url.to_string(),
+                });
+            }
+        }
+    }
+}
+
+fn send_once(
+    post: bool,
+    url: &str,
+    bearer: Option<&str>,
+    body: &Body,
+) -> Result<(u16, Vec<u8>), ureq::Error> {
     let auth = bearer.map(|t| format!("Bearer {t}"));
     let result = if post {
         let mut req = agent().post(url);
@@ -162,8 +207,12 @@ fn send_blocking(post: bool, url: &str, bearer: Option<&str>, body: Body) -> Res
         match body {
             Body::Json(v) => req
                 .header("Content-Type", "application/json")
-                .send(serde_json::to_vec(&v)?),
+                .send(v.to_string().as_bytes()),
             Body::Form(fields) => req.send_form(fields.iter().map(|(k, v)| (*k, v.as_str()))),
+            Body::Raw {
+                content_type,
+                bytes,
+            } => req.header("Content-Type", content_type).send(&bytes[..]),
             Body::Empty => req.send_empty(),
         }
     } else {
@@ -173,19 +222,14 @@ fn send_blocking(post: bool, url: &str, bearer: Option<&str>, body: Body) -> Res
         }
         req.call()
     };
-    let mut resp = result.map_err(|e| HttpError::from_ureq(url, e))?;
+    let mut resp = result?;
     let status = resp.status().as_u16();
     let body = resp
         .body_mut()
         .with_config()
         .limit(MAX_BODY)
-        .read_to_vec()
-        .map_err(|e| HttpError::from_ureq(url, e))?;
-    Ok(Response {
-        status,
-        body,
-        url: url.to_string(),
-    })
+        .read_to_vec()?;
+    Ok((status, body))
 }
 
 /// Sends a request on the blocking pool. Non-2xx replies are returned, not treated as errors.

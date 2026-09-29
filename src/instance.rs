@@ -39,6 +39,8 @@ pub struct InstanceConfig {
     /// Built-in icon key, or `file:<name>` for a PNG in the icons folder.
     pub icon: String,
     pub group: Option<String>,
+    /// Mods left alone by "Check for updates" (fabric.mod.json id, or file name for other jars).
+    pub pinned_mods: Vec<String>,
 }
 
 impl Default for InstanceConfig {
@@ -56,6 +58,7 @@ impl Default for InstanceConfig {
             join_server: String::new(),
             icon: "grass".into(),
             group: None,
+            pinned_mods: Vec::new(),
         }
     }
 }
@@ -154,9 +157,9 @@ impl Instance {
         Ok(inst)
     }
 
-    /// Copies the instance (worlds, mods, configs) under a new name. A failed copy is removed
-    /// again so no half-copied instance is left behind.
-    pub fn duplicate(&self, name: &str) -> Result<Instance> {
+    /// Copies the instance under a new name, with only the chosen parts of the game folder.
+    /// A failed copy is removed again so no half-copied instance is left behind.
+    pub fn duplicate(&self, name: &str, parts: &CopyParts) -> Result<Instance> {
         let mut cfg = self.cfg.clone();
         cfg.name = name.trim().to_string();
         let copy = Instance {
@@ -164,10 +167,22 @@ impl Instance {
             cfg,
         };
         let result = (|| {
-            if self.game_dir().exists() {
-                util::copy_dir(&self.game_dir(), &copy.game_dir())?;
-            } else {
-                std::fs::create_dir_all(copy.mods_dir())?;
+            std::fs::create_dir_all(copy.mods_dir())?;
+            let Ok(entries) = std::fs::read_dir(self.game_dir()) else {
+                return copy.save();
+            };
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !parts.includes(&name) {
+                    continue;
+                }
+                let to = copy.game_dir().join(&name);
+                if entry.file_type()?.is_dir() {
+                    util::copy_dir(&entry.path(), &to)?;
+                } else {
+                    std::fs::copy(entry.path(), &to)?;
+                }
             }
             copy.save()
         })();
@@ -190,5 +205,82 @@ impl Instance {
             .find(|i| i.id == query)
             .or_else(|| all.iter().find(|i| i.cfg.name.to_lowercase() == q))
             .cloned()
+    }
+}
+
+/// Which parts of the game folder a copy takes, by top-level file or folder name.
+#[derive(Clone, Debug)]
+pub struct CopyParts {
+    pub worlds: bool,
+    pub mods: bool,
+    pub configs: bool,
+    pub resource_packs: bool,
+    pub shader_packs: bool,
+    pub options: bool,
+    pub screenshots: bool,
+    pub logs: bool,
+    pub other: bool,
+}
+
+impl Default for CopyParts {
+    fn default() -> Self {
+        Self {
+            worlds: true,
+            mods: true,
+            configs: true,
+            resource_packs: true,
+            shader_packs: true,
+            options: true,
+            screenshots: false,
+            logs: false,
+            other: true,
+        }
+    }
+}
+
+impl CopyParts {
+    /// The switches with their labels, for the Copy dialog.
+    pub fn fields(&mut self) -> [(&'static str, &mut bool); 9] {
+        [
+            ("Worlds (saves)", &mut self.worlds),
+            ("Mods", &mut self.mods),
+            ("Mod configs (config)", &mut self.configs),
+            ("Resource packs", &mut self.resource_packs),
+            ("Shader packs", &mut self.shader_packs),
+            ("Options, keybinds and server list", &mut self.options),
+            ("Screenshots", &mut self.screenshots),
+            ("Logs and crash reports", &mut self.logs),
+            ("Everything else", &mut self.other),
+        ]
+    }
+
+    pub fn includes(&self, top_level: &str) -> bool {
+        match top_level.to_ascii_lowercase().as_str() {
+            "saves" => self.worlds,
+            "mods" => self.mods,
+            "config" | "defaultconfigs" => self.configs,
+            "resourcepacks" => self.resource_packs,
+            "shaderpacks" => self.shader_packs,
+            "options.txt" | "optionsof.txt" | "optionsshaders.txt" | "servers.dat"
+            | "servers.dat_old" => self.options,
+            "screenshots" => self.screenshots,
+            "logs" | "crash-reports" => self.logs,
+            _ => self.other,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_parts() {
+        let mut p = CopyParts::default();
+        assert!(p.includes("saves") && p.includes("options.txt") && p.includes("journeymap"));
+        assert!(!p.includes("logs") && !p.includes("screenshots"));
+        p.worlds = false;
+        p.other = false;
+        assert!(!p.includes("Saves") && !p.includes("journeymap") && p.includes("mods"));
     }
 }

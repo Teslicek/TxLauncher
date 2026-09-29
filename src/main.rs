@@ -13,6 +13,7 @@ mod mojang;
 mod net;
 mod paths;
 mod shortcut;
+mod skin;
 mod sysdialog;
 mod ui;
 mod util;

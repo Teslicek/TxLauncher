@@ -294,22 +294,53 @@ fn accounts_page(app: &mut App, ui: &mut egui::Ui) {
                 action = Some("offline");
             }
             ui.add_space(8.0);
+            let microsoft = app.accounts.selected().is_some_and(|a| a.is_microsoft());
+            let uploading = app.skin_uploading.is_some();
+            if side_button(ui, "Change skin...", microsoft && !uploading) {
+                action = Some("skin");
+            }
+            if uploading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Uploading skin...");
+                });
+            } else if !microsoft && selected_uuid.is_some() {
+                ui.label(
+                    RichText::new("Offline accounts use the default skin.").color(theme::DIM_TEXT),
+                );
+            }
+            ui.add_space(8.0);
             if side_button(ui, "Remove", selected_uuid.is_some()) {
                 action = Some("remove");
             }
         });
     egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
-        let widths = [30.0, 200.0, 110.0, 300.0];
+        let widths = [30.0, 30.0, 200.0, 110.0, 300.0];
+        let list = app.accounts.accounts.clone();
+        let heads: Vec<_> = list.iter().map(|a| app.head(a)).collect();
         egui::Frame::new().fill(theme::BASE).stroke(egui::Stroke::new(1.0, theme::BORDER)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.set_min_height(140.0);
-            table_row(ui, false, &["", "Username", "Type", "UUID"], &widths);
+            table_row(ui, false, &["", "", "Username", "Type", "UUID"], &widths);
             let mut pick = None;
-            for a in &app.accounts.accounts {
+            for (a, head) in list.iter().zip(heads) {
                 let is_default = Some(&a.uuid) == selected_uuid.as_ref();
                 let kind = if a.is_microsoft() { "Microsoft" } else { "Offline" };
                 let mark = if is_default { "★" } else { "" };
-                if table_row(ui, is_default, &[mark, &a.name, kind, &a.uuid], &widths).clicked() {
+                let resp = table_row(ui, is_default, &[mark, "", &a.name, kind, &a.uuid], &widths);
+                if let Some(tex) = head {
+                    let r = egui::Rect::from_center_size(
+                        egui::pos2(resp.rect.left() + widths[0] + 14.0, resp.rect.center().y),
+                        egui::vec2(16.0, 16.0),
+                    );
+                    ui.painter().image(
+                        tex,
+                        r,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                }
+                if resp.clicked() {
                     pick = Some(a.uuid.clone());
                 }
             }
@@ -389,6 +420,39 @@ fn accounts_page(app: &mut App, ui: &mut egui::Ui) {
             app.accounts.upsert(Account::offline(&name));
             app.offline_name.clear();
             app.save_accounts();
+        }
+        Some("skin") => {
+            let Some(acc) = app.accounts.selected().cloned() else {
+                return;
+            };
+            let Some(path) =
+                crate::sysdialog::pick_file("Choose a skin", Some(("Skin image", &["png"])))
+            else {
+                return;
+            };
+            match crate::skin::check_skin_file(&path) {
+                Ok(png) => {
+                    let preview = crate::skin::head_from_skin(&png).map(|h| {
+                        ui.ctx().load_texture(
+                            "skin-preview",
+                            egui::ColorImage::from_rgba_unmultiplied(h.size, &h.rgba),
+                            egui::TextureOptions::NEAREST,
+                        )
+                    });
+                    app.dialog = Some(super::dialogs::Dialog::Skin {
+                        account: acc.uuid,
+                        name: acc.name,
+                        file: path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        png,
+                        slim: false,
+                        preview,
+                    });
+                }
+                Err(e) => app.toast(format!("{e:#}"), true),
+            }
         }
         Some("remove") => {
             if let Some(u) = selected_uuid {

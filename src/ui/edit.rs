@@ -41,7 +41,6 @@ pub struct EditState {
     pub page: EditPage,
     /// Which run's output the Minecraft Log page shows.
     pub log_run: Option<u64>,
-    browse: bool,
     mod_filter: String,
     selected_mods: HashSet<PathBuf>,
     log_filter: String,
@@ -59,7 +58,6 @@ impl Default for EditState {
         Self {
             page: EditPage::Version,
             log_run: None,
-            browse: false,
             mod_filter: String::new(),
             selected_mods: HashSet::new(),
             log_filter: String::new(),
@@ -513,7 +511,7 @@ fn version_editor(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
 
 // ---- Mods ----
 
-fn loader_name(inst: &Instance) -> &'static str {
+pub fn loader_name(inst: &Instance) -> &'static str {
     match inst.cfg.loader {
         Loader::Fabric { .. } => "fabric",
         Loader::Vanilla => "minecraft",
@@ -521,8 +519,8 @@ fn loader_name(inst: &Instance) -> &'static str {
 }
 
 fn mods_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
-    if app.edit.browse {
-        return browse_page(app, ui, inst);
+    if app.browse.open {
+        return super::browse::page(app, ui, inst);
     }
     page_title(ui, "Mods");
     if !app.mods.contains_key(&inst.id) {
@@ -551,6 +549,7 @@ fn mods_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
                 ("Enable", "enable", !running && !selected.is_empty()),
                 ("Disable", "disable", !running && !selected.is_empty()),
                 ("View folder", "folder", true),
+                ("Pin / Unpin", "pin", !selected.is_empty()),
                 ("Check for updates", "check", !busy && !list.is_empty()),
                 ("Refresh", "refresh", true),
             ] {
@@ -601,58 +600,67 @@ fn mods_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
                 );
             });
             let filter = edit.mod_filter.to_lowercase();
-            let widths = [28.0, 260.0, 150.0, 300.0];
+            let icons = &mut app.mod_icons;
+            let pinned = &inst.cfg.pinned_mods;
+            let widths = [28.0, 40.0];
             egui::Frame::new()
                 .fill(theme::BASE)
                 .stroke(egui::Stroke::new(1.0, theme::BORDER))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    header_row(ui, &["", "Name", "Version", "File"], &widths);
-                    egui::ScrollArea::vertical()
-                        .auto_shrink(false)
-                        .show(ui, |ui| {
-                            if list.is_empty() {
-                                ui.add_space(8.0);
-                                ui.label(
-                                    RichText::new(
-                                        "  No mods. Use \"Download mods\" or \"Add file\".",
-                                    )
-                                    .color(theme::DIM_TEXT),
-                                );
-                            }
-                            for m in list.iter().filter(|m| {
-                                filter.is_empty()
-                                    || m.name.to_lowercase().contains(&filter)
-                                    || m.file_name.to_lowercase().contains(&filter)
-                            }) {
+                    // Name gets half of the text space; version and authors share the rest.
+                    let rest = (ui.available_width() - widths[0] - widths[1]).max(240.0);
+                    let (version_w, authors_w) = (rest * 0.22, rest * 0.28);
+                    let widths = [
+                        widths[0],
+                        widths[1],
+                        rest - version_w - authors_w,
+                        version_w,
+                        authors_w,
+                    ];
+                    header_row(ui, &["", "", "Name", "Version", "Authors"], &widths);
+                    let shown: Vec<&crate::mods::ModEntry> = list
+                        .iter()
+                        .filter(|m| {
+                            filter.is_empty()
+                                || m.name.to_lowercase().contains(&filter)
+                                || m.file_name.to_lowercase().contains(&filter)
+                                || m.authors.to_lowercase().contains(&filter)
+                        })
+                        .collect();
+                    if list.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("  No mods. Use \"Download mods\" or \"Add file\".")
+                                .color(theme::DIM_TEXT),
+                        );
+                    }
+                    egui::ScrollArea::vertical().auto_shrink(false).show_rows(
+                        ui,
+                        MOD_ROW,
+                        shown.len(),
+                        |ui, range| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for m in &shown[range] {
                                 let is_sel = edit.selected_mods.contains(&m.path);
-                                let resp = table_row(
-                                    ui,
-                                    is_sel,
-                                    &["", &m.name, &m.version, &m.file_name],
-                                    &widths,
-                                );
-                                // Checkbox in the first column.
-                                let box_rect = egui::Rect::from_center_size(
-                                    egui::pos2(resp.rect.left() + 14.0, resp.rect.center().y),
-                                    egui::vec2(13.0, 13.0),
-                                );
-                                let p = ui.painter();
-                                p.rect_filled(box_rect, 2.0, theme::BASE);
-                                p.rect_stroke(
-                                    box_rect,
-                                    2.0,
-                                    egui::Stroke::new(1.0, Color32::from_gray(130)),
-                                    egui::StrokeKind::Inside,
-                                );
-                                if m.enabled {
-                                    p.text(
-                                        box_rect.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        "✔",
-                                        egui::FontId::proportional(12.0),
-                                        theme::HIGHLIGHT,
-                                    );
+                                let is_pinned = pinned.contains(&m.pin_key());
+                                let resp = mod_row(ui, icons, m, is_sel, is_pinned, &widths);
+                                let mut pin_toggle = false;
+                                resp.context_menu(|ui| {
+                                    let text = if is_pinned {
+                                        "Unpin (include in updates)"
+                                    } else {
+                                        "Pin (skip when updating)"
+                                    };
+                                    if ui.button(text).clicked() {
+                                        pin_toggle = true;
+                                        ui.close();
+                                    }
+                                });
+                                if pin_toggle {
+                                    action = Some(if is_pinned { "unpin1" } else { "pin1" });
+                                    edit.selected_mods.clear();
+                                    edit.selected_mods.insert(m.path.clone());
                                 }
                                 if resp.clicked() {
                                     let on_box = resp
@@ -678,7 +686,8 @@ fn mods_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
                                     }
                                 }
                             }
-                        });
+                        },
+                    );
                 });
         });
 
@@ -686,12 +695,7 @@ fn mods_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
         app.toast(e, true);
     }
     match action {
-        Some("download") => {
-            app.edit.browse = true;
-            if app.search_for != inst.id {
-                app.search_results = None;
-            }
-        }
+        Some("download") => super::browse::open(app, inst),
         Some("add") => {
             let files = crate::sysdialog::pick_files("Add mod files", Some(("Mod", &["jar"])));
             if !files.is_empty() {
@@ -725,10 +729,187 @@ fn mods_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
             app.refresh_mods(inst);
         }
         Some("folder") => util::open_path(&inst.mods_dir()),
+        Some(a @ ("pin" | "pin1" | "unpin1")) => {
+            let keys: Vec<String> = list
+                .iter()
+                .filter(|m| app.edit.selected_mods.contains(&m.path))
+                .map(|m| m.pin_key())
+                .collect();
+            // "Pin / Unpin" on a mixed selection pins them all.
+            let pin = match a {
+                "pin1" => true,
+                "unpin1" => false,
+                _ => !keys.iter().all(|k| inst.cfg.pinned_mods.contains(k)),
+            };
+            app.update_instance(&inst.id, |c| {
+                c.pinned_mods.retain(|k| !keys.contains(k));
+                if pin {
+                    c.pinned_mods.extend(keys);
+                    c.pinned_mods.sort();
+                }
+            });
+            // Pinned mods drop out of any update list shown now.
+            if pin && let Some(u) = app.updates.get_mut(&inst.id) {
+                u.retain(|(m, _)| !app.edit.selected_mods.contains(&m.path));
+            }
+        }
         Some("check") => check_updates(app, inst, list),
         Some("update") => apply_updates(app, inst),
         Some("refresh") => app.refresh_mods(inst),
         _ => {}
+    }
+}
+
+const MOD_ROW: f32 = 38.0;
+
+/// One row of the installed mods table: enabled box, icon, name over description, version,
+/// authors, and a pin mark.
+fn mod_row(
+    ui: &mut egui::Ui,
+    icons: &mut std::collections::HashMap<
+        usize,
+        (std::sync::Arc<crate::mods::Icon>, egui::TextureHandle),
+    >,
+    m: &crate::mods::ModEntry,
+    selected: bool,
+    pinned: bool,
+    widths: &[f32; 5],
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), MOD_ROW),
+        egui::Sense::click(),
+    );
+    let painter = ui.painter_at(rect);
+    if selected {
+        painter.rect_filled(rect, 0.0, theme::HIGHLIGHT);
+    } else if resp.hovered() {
+        painter.rect_filled(rect, 0.0, Color32::from_white_alpha(12));
+    }
+    let (main, dim) = if selected {
+        (Color32::BLACK, Color32::from_gray(40))
+    } else if m.enabled {
+        (theme::TEXT, theme::DIM_TEXT)
+    } else {
+        (Color32::from_gray(120), Color32::from_gray(95))
+    };
+
+    let box_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 14.0, rect.center().y),
+        egui::vec2(13.0, 13.0),
+    );
+    painter.rect_filled(box_rect, 2.0, theme::BASE);
+    painter.rect_stroke(
+        box_rect,
+        2.0,
+        egui::Stroke::new(1.0, Color32::from_gray(130)),
+        egui::StrokeKind::Inside,
+    );
+    if m.enabled {
+        painter.text(
+            box_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "✔",
+            egui::FontId::proportional(12.0),
+            theme::HIGHLIGHT,
+        );
+    }
+
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + widths[0] + 18.0, rect.center().y),
+        egui::vec2(32.0, 32.0),
+    );
+    match &m.icon {
+        Some(icon) => {
+            let key = std::sync::Arc::as_ptr(icon) as usize;
+            let tex = &icons
+                .entry(key)
+                .or_insert_with(|| {
+                    let t = ui.ctx().load_texture(
+                        format!("mod-icon-{key}"),
+                        egui::ColorImage::from_rgba_unmultiplied(icon.size, &icon.rgba),
+                        egui::TextureOptions::NEAREST,
+                    );
+                    (icon.clone(), t)
+                })
+                .1;
+            // Keep the aspect ratio of non-square icons.
+            let [w, h] = icon.size.map(|v| v as f32);
+            let r = egui::Rect::from_center_size(
+                icon_rect.center(),
+                egui::vec2(32.0 * (w / h).min(1.0), 32.0 * (h / w).min(1.0)),
+            );
+            let tint = if m.enabled {
+                Color32::WHITE
+            } else {
+                Color32::from_gray(110)
+            };
+            painter.image(
+                tex.id(),
+                r,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                tint,
+            );
+        }
+        None => {
+            painter.rect_filled(icon_rect.shrink(2.0), 3.0, Color32::from_gray(55));
+        }
+    }
+
+    let mut x = rect.left() + widths[0] + widths[1] + 4.0;
+    let name_clip = egui::Rect::from_min_max(
+        egui::pos2(x, rect.top()),
+        egui::pos2(x + widths[2] - 8.0, rect.bottom()),
+    );
+    let name_painter = painter.with_clip_rect(name_clip);
+    let name = if pinned {
+        format!("📌 {}", m.name)
+    } else {
+        m.name.clone()
+    };
+    name_painter.text(
+        egui::pos2(x, rect.top() + 11.0),
+        egui::Align2::LEFT_CENTER,
+        name,
+        egui::FontId::proportional(13.5),
+        main,
+    );
+    let second = if m.description.is_empty() {
+        &m.file_name
+    } else {
+        &m.description
+    };
+    name_painter.text(
+        egui::pos2(x, rect.top() + 27.0),
+        egui::Align2::LEFT_CENTER,
+        second,
+        egui::FontId::proportional(11.5),
+        dim,
+    );
+    x += widths[2];
+    for (text, w) in [(&m.version, widths[3]), (&m.authors, widths[4])] {
+        let clip = egui::Rect::from_min_max(
+            egui::pos2(x, rect.top()),
+            egui::pos2(x + w - 8.0, rect.bottom()),
+        );
+        painter.with_clip_rect(clip).text(
+            egui::pos2(x, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            text,
+            egui::FontId::proportional(12.5),
+            main,
+        );
+        x += w;
+    }
+    let tip = if m.description.is_empty() {
+        m.file_name.clone()
+    } else {
+        format!("{}\n\n{}", m.description, m.file_name)
+    };
+    let resp = resp.on_hover_text(tip);
+    if pinned {
+        resp.on_hover_text("Pinned: \"Check for updates\" leaves this mod alone.")
+    } else {
+        resp
     }
 }
 
@@ -739,9 +920,18 @@ fn check_updates(app: &mut App, inst: &Instance, list: std::sync::Arc<Vec<crate:
         inst.cfg.game_version.clone(),
         loader_name(inst),
     );
+    let pinned = inst.cfg.pinned_mods.clone();
     app.spawn(async move {
         let result = async {
-            let list = tokio::task::spawn_blocking(move || crate::mods::with_hashes(&list)).await?;
+            let list = tokio::task::spawn_blocking(move || {
+                let unpinned: Vec<_> = list
+                    .iter()
+                    .filter(|m| !pinned.contains(&m.pin_key()))
+                    .cloned()
+                    .collect();
+                crate::mods::with_hashes(&unpinned)
+            })
+            .await?;
             let hashes: Vec<String> = list
                 .iter()
                 .filter(|m| !m.sha1.is_empty())
@@ -799,183 +989,6 @@ fn apply_updates(app: &mut App, inst: &Instance) {
             result: result.map_err(err_str),
         }
     });
-}
-
-fn start_search(app: &mut App, inst: &Instance, offset: u32) {
-    app.search_generation += 1;
-    app.search_offset = offset;
-    app.search_for = inst.id.clone();
-    let generation = app.search_generation;
-    let (query, game, loader) = (
-        app.search_query.trim().to_string(),
-        inst.cfg.game_version.clone(),
-        loader_name(inst),
-    );
-    app.spawn(async move {
-        Msg::Search {
-            generation,
-            result: modrinth::search(&query, &game, loader, offset)
-                .await
-                .map_err(err_str),
-        }
-    });
-}
-
-fn browse_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
-    ui.horizontal(|ui| {
-        if ui.button("⏴ Back").clicked() {
-            app.edit.browse = false;
-        }
-        ui.label(
-            RichText::new("Download mods from Modrinth")
-                .size(17.0)
-                .strong(),
-        );
-    });
-    ui.separator();
-    if app.search_for != inst.id {
-        app.search_results = None;
-        start_search(app, inst, 0);
-    }
-    ui.horizontal(|ui| {
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut app.search_query)
-                .hint_text("Search")
-                .desired_width(320.0),
-        );
-        if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-            || ui.button("Search").clicked()
-        {
-            start_search(app, inst, 0);
-        }
-        ui.label(
-            RichText::new(format!("Fabric, {}", inst.cfg.game_version)).color(theme::DIM_TEXT),
-        );
-    });
-    let installed_ids: HashSet<String> = app
-        .mods
-        .get(&inst.id)
-        .map(|l| l.iter().map(|m| m.mod_id.clone()).collect())
-        .unwrap_or_default();
-    let results = match &app.search_results {
-        None => {
-            ui.spinner();
-            return;
-        }
-        Some(Err(e)) => {
-            ui.label(RichText::new(e).color(Color32::LIGHT_RED));
-            return;
-        }
-        Some(Ok(r)) => r.clone(),
-    };
-    let mut install = None;
-    let mut page = None;
-    egui::ScrollArea::vertical()
-        .auto_shrink(false)
-        .show(ui, |ui| {
-            for hit in &results.hits {
-                egui::Frame::new()
-                    .fill(theme::BASE)
-                    .inner_margin(6)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.set_width(ui.available_width() - 120.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(&hit.title).strong());
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "by {}, {} downloads",
-                                            hit.author, hit.downloads
-                                        ))
-                                        .small()
-                                        .color(theme::DIM_TEXT),
-                                    );
-                                });
-                                ui.label(&hit.description);
-                            });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let present = installed_ids.contains(&hit.slug)
-                                        || installed_ids.contains(&hit.slug.replace('-', "_"));
-                                    if app.installing.contains(&hit.project_id) {
-                                        ui.spinner();
-                                    } else if present {
-                                        ui.label(
-                                            RichText::new("Installed").color(theme::HIGHLIGHT),
-                                        );
-                                    } else if ui.button("Install").clicked() {
-                                        install = Some(hit.project_id.clone());
-                                    }
-                                },
-                            );
-                        });
-                    });
-                ui.add_space(2.0);
-            }
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(app.search_offset > 0, egui::Button::new("Previous"))
-                    .clicked()
-                {
-                    page = Some(app.search_offset.saturating_sub(30));
-                }
-                let shown_to = app.search_offset as u64 + results.hits.len() as u64;
-                ui.label(format!(
-                    "{}-{} of {}",
-                    app.search_offset + 1,
-                    shown_to,
-                    results.total_hits
-                ));
-                if ui
-                    .add_enabled(shown_to < results.total_hits, egui::Button::new("Next"))
-                    .clicked()
-                {
-                    page = Some(app.search_offset + 30);
-                }
-            });
-        });
-    if let Some(offset) = page {
-        start_search(app, inst, offset);
-    }
-    if let Some(project) = install {
-        app.installing.insert(project.clone());
-        let (id, dir, game, loader) = (
-            inst.id.clone(),
-            inst.mods_dir(),
-            inst.cfg.game_version.clone(),
-            loader_name(inst),
-        );
-        let listed = app.mods.get(&inst.id).cloned().unwrap_or_default();
-        app.spawn(async move {
-            let result = async {
-                let known: Vec<String> =
-                    tokio::task::spawn_blocking(move || crate::mods::with_hashes(&listed))
-                        .await?
-                        .into_iter()
-                        .map(|m| m.sha1)
-                        .filter(|h| !h.is_empty())
-                        .collect();
-                // Project ids of what's already installed, so dependencies aren't downloaded twice.
-                let mut installed: HashSet<String> = modrinth::versions_for_hashes(&known)
-                    .await
-                    .unwrap_or_default()
-                    .into_values()
-                    .map(|v| v.project_id)
-                    .collect();
-                std::fs::create_dir_all(&dir)?;
-                modrinth::install(&project, &game, loader, &dir, &mut installed).await
-            }
-            .await;
-            Msg::ModsInstalled {
-                inst: id,
-                project,
-                result: result.map_err(err_str),
-            }
-        });
-    }
 }
 
 // ---- Logs ----

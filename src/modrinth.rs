@@ -6,7 +6,20 @@ use std::path::Path;
 
 use crate::net;
 
-const API: &str = "https://api.modrinth.com/v2";
+const MODRINTH: &str = "https://api.modrinth.com/v2";
+
+/// Modrinth's API root. Debug builds can point it at a local mock server for UI tests.
+fn api() -> &'static str {
+    #[cfg(debug_assertions)]
+    {
+        static BASE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            std::env::var("TXLAUNCHER_MODRINTH_API").unwrap_or_else(|_| MODRINTH.to_string())
+        });
+        BASE.as_str()
+    }
+    #[cfg(not(debug_assertions))]
+    MODRINTH
+}
 
 #[derive(Deserialize, Clone, Debug)]
 pub struct SearchResponse {
@@ -22,7 +35,13 @@ pub struct Hit {
     pub description: String,
     pub downloads: u64,
     #[serde(default)]
+    pub follows: u64,
+    #[serde(default)]
     pub author: String,
+    #[serde(default)]
+    pub icon_url: Option<String>,
+    #[serde(default)]
+    pub display_categories: Vec<String>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
@@ -34,6 +53,66 @@ pub struct Version {
     pub files: Vec<VersionFile>,
     #[serde(default)]
     pub dependencies: Vec<Dependency>,
+    /// Markdown, can be long; only project version lists carry it.
+    #[serde(default)]
+    pub changelog: Option<String>,
+    /// release, beta or alpha.
+    #[serde(default)]
+    pub version_type: String,
+    #[serde(default)]
+    pub date_published: String,
+}
+
+/// Search result order, as Modrinth's `index` parameter.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sort {
+    Relevance,
+    Downloads,
+    Follows,
+    Newest,
+    Updated,
+}
+
+impl Sort {
+    pub const ALL: [Sort; 5] = [
+        Sort::Relevance,
+        Sort::Downloads,
+        Sort::Follows,
+        Sort::Newest,
+        Sort::Updated,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Sort::Relevance => "Relevance",
+            Sort::Downloads => "Downloads",
+            Sort::Follows => "Follows",
+            Sort::Newest => "Newest",
+            Sort::Updated => "Last updated",
+        }
+    }
+    fn index(self) -> &'static str {
+        match self {
+            Sort::Relevance => "relevance",
+            Sort::Downloads => "downloads",
+            Sort::Follows => "follows",
+            Sort::Newest => "newest",
+            Sort::Updated => "updated",
+        }
+    }
+}
+
+#[derive(Deserialize, Clone, Debug)]
+struct Category {
+    name: String,
+    project_type: String,
+    #[serde(default)]
+    header: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Project {
+    pub id: String,
+    pub title: String,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
@@ -76,25 +155,60 @@ pub async fn search(
     query: &str,
     game_version: &str,
     loader: &str,
+    sort: Sort,
+    category: Option<&str>,
     offset: u32,
 ) -> Result<SearchResponse> {
-    let facets = json!([
-        ["project_type:mod"],
-        [format!("categories:{loader}")],
-        [format!("versions:{game_version}")]
-    ])
-    .to_string();
+    let mut facets = vec![
+        json!(["project_type:mod"]),
+        json!([format!("categories:{loader}")]),
+        json!([format!("versions:{game_version}")]),
+    ];
+    if let Some(c) = category {
+        facets.push(json!([format!("categories:{c}")]));
+    }
     let url = format!(
-        "{API}/search?query={}&facets={}&limit=30&offset={offset}&index={}",
+        "{}/search?query={}&facets={}&limit=30&offset={offset}&index={}",
+        api(),
         encode(query),
-        encode(&facets),
-        if query.is_empty() {
-            "downloads"
-        } else {
-            "relevance"
-        }
+        encode(&serde_json::Value::from(facets).to_string()),
+        sort.index()
     );
     net::get_json(&url).await
+}
+
+/// Mod categories (not loaders or resolutions), sorted by name.
+pub async fn categories() -> Result<Vec<String>> {
+    let all: Vec<Category> = net::get_json(&format!("{}/tag/category", api())).await?;
+    let mut names: Vec<String> = all
+        .into_iter()
+        .filter(|c| c.project_type == "mod" && c.header == "categories")
+        .map(|c| c.name)
+        .collect();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+/// Titles of several projects in one request.
+pub async fn projects(ids: &[String]) -> Result<Vec<Project>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    net::get_json(&format!(
+        "{}/projects?ids={}",
+        api(),
+        encode(&json!(ids).to_string())
+    ))
+    .await
+}
+
+/// Raw bytes of a small file such as a project icon.
+pub async fn fetch_bytes(url: &str) -> Result<Vec<u8>> {
+    Ok(net::send(false, url, None, net::Body::Empty)
+        .await?
+        .error_for_status()?
+        .body)
 }
 
 /// Compatible versions of a project, newest first.
@@ -104,7 +218,8 @@ pub async fn project_versions(
     loader: &str,
 ) -> Result<Vec<Version>> {
     let url = format!(
-        "{API}/project/{project}/version?loaders={}&game_versions={}",
+        "{}/project/{project}/version?loaders={}&game_versions={}",
+        api(),
         encode(&json!([loader]).to_string()),
         encode(&json!([game_version]).to_string())
     );
@@ -112,7 +227,7 @@ pub async fn project_versions(
 }
 
 pub async fn version(id: &str) -> Result<Version> {
-    net::get_json(&format!("{API}/version/{id}")).await
+    net::get_json(&format!("{}/version/{id}", api())).await
 }
 
 /// Newest compatible version for each sha1 hash that Modrinth knows.
@@ -125,7 +240,7 @@ pub async fn latest_for_hashes(
         return Ok(HashMap::new());
     }
     net::post_json(
-        &format!("{API}/version_files/update"),
+        &format!("{}/version_files/update", api()),
         json!({"hashes": hashes, "algorithm": "sha1", "loaders": [loader], "game_versions": [game_version]}),
     )
     .await
@@ -137,7 +252,7 @@ pub async fn versions_for_hashes(hashes: &[String]) -> Result<HashMap<String, Ve
         return Ok(HashMap::new());
     }
     net::post_json(
-        &format!("{API}/version_files"),
+        &format!("{}/version_files", api()),
         json!({"hashes": hashes, "algorithm": "sha1"}),
     )
     .await
@@ -153,17 +268,18 @@ pub async fn download_file(file: &VersionFile, dir: &Path) -> Result<()> {
     net::download_one(&dl).await
 }
 
-/// Installs a project plus its required dependencies. `installed` holds project ids already
-/// present in the instance and is extended with what gets installed. Returns installed file names.
+/// Installs projects (at a chosen version, or the newest compatible one) plus their required
+/// dependencies. `installed` holds project ids already present in the instance and is extended
+/// with what gets installed. Returns installed file names.
 pub async fn install(
-    project: &str,
+    wanted: &[(String, Option<String>)],
     game_version: &str,
     loader: &str,
     mods_dir: &Path,
     installed: &mut HashSet<String>,
 ) -> Result<Vec<String>> {
     let mut done = Vec::new();
-    let mut queue = vec![(project.to_string(), None::<String>)];
+    let mut queue: Vec<(String, Option<String>)> = wanted.iter().rev().cloned().collect();
     while let Some((project_id, version_id)) = queue.pop() {
         if installed.contains(&project_id) {
             continue;
@@ -179,7 +295,9 @@ pub async fn install(
                 })?,
         };
         let file = v.primary_file().context("version has no files")?;
-        download_file(file, mods_dir).await?;
+        download_file(file, mods_dir)
+            .await
+            .with_context(|| format!("downloading {}", file.filename))?;
         installed.insert(v.project_id.clone());
         installed.insert(project_id);
         done.push(file.filename.clone());

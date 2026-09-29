@@ -4,7 +4,7 @@ use eframe::egui::{self, Color32, RichText};
 
 use super::{App, icons, theme};
 use crate::fabric::LoaderInfo;
-use crate::instance::{Instance, InstanceConfig, Loader};
+use crate::instance::{CopyParts, Instance, InstanceConfig, Loader};
 use crate::{paths, shortcut, util, validate};
 
 pub struct NewInstance {
@@ -33,12 +33,25 @@ pub enum Dialog {
     Copy {
         inst: String,
         name: String,
+        parts: CopyParts,
+    },
+    RenameGroup {
+        old: String,
+        new: String,
     },
     Delete {
         inst: String,
     },
     Icon {
         inst: String,
+    },
+    Skin {
+        account: String,
+        name: String,
+        file: String,
+        png: Vec<u8>,
+        slim: bool,
+        preview: Option<egui::TextureHandle>,
     },
     Shortcut {
         inst: String,
@@ -178,8 +191,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             let mut done = false;
             let closed = modal("rename", "Rename instance", ctx, 320.0, |ui| {
                 let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
-                r.request_focus();
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                // After the check: requesting focus first would hide that Enter just took it away.
+                r.request_focus();
                 let valid = validate::instance_name(name);
                 theme::error_notice(ui, &valid);
                 let (ok, cancel) = ok_cancel(ui, "OK", valid.is_ok());
@@ -192,14 +206,70 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             });
             !(done || closed)
         }
-        Dialog::Copy { inst, name } => {
+        Dialog::Skin {
+            account,
+            name,
+            file,
+            png,
+            slim,
+            preview,
+        } => {
             let mut done = false;
-            let closed = modal("copy", "Copy instance", ctx, 340.0, |ui| {
+            let closed = modal("skin", "Change skin", ctx, 340.0, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(t) = preview {
+                        ui.image((t.id(), egui::vec2(48.0, 48.0)));
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(name.as_str()).strong());
+                        ui.label(RichText::new(file.as_str()).color(theme::DIM_TEXT));
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label("Arm model:");
+                ui.radio_value(slim, false, "Classic (4 px arms, Steve)");
+                ui.radio_value(slim, true, "Slim (3 px arms, Alex)");
+                let (ok, cancel) = ok_cancel(ui, "Upload", true);
+                if ok {
+                    app.upload_skin(account, std::mem::take(png), *slim);
+                    done = true;
+                }
+                done |= cancel;
+            });
+            !(done || closed)
+        }
+        Dialog::RenameGroup { old, new } => {
+            let mut done = false;
+            let closed = modal("rename_group", "Rename group", ctx, 320.0, |ui| {
+                let r = ui.add(egui::TextEdit::singleline(new).desired_width(f32::INFINITY));
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                // After the check: requesting focus first would hide that Enter just took it away.
+                r.request_focus();
+                let valid =
+                    validate::instance_name(new).map_err(|e| e.replace("name", "group name"));
+                theme::error_notice(ui, &valid);
+                let (ok, cancel) = ok_cancel(ui, "OK", valid.is_ok());
+                if (ok || enter) && valid.is_ok() {
+                    app.rename_group(old, new.trim());
+                    done = true;
+                }
+                done |= cancel;
+            });
+            !(done || closed)
+        }
+        Dialog::Copy { inst, name, parts } => {
+            let mut done = false;
+            let closed = modal("copy", "Copy instance", ctx, 360.0, |ui| {
                 ui.label("Name of the copy:");
                 let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.add_space(4.0);
+                ui.label("Copy:");
+                for (label, on) in parts.fields() {
+                    ui.checkbox(on, label);
+                }
                 ui.label(
-                    RichText::new("Worlds, mods, configs and settings are copied.")
+                    RichText::new("The instance's settings are always copied.")
                         .color(theme::DIM_TEXT),
                 );
                 let valid = validate::instance_name(name);
@@ -207,7 +277,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 let (ok, cancel) = ok_cancel(ui, "Copy", valid.is_ok());
                 if (ok || enter) && valid.is_ok() {
                     if let Some(src) = app.instance(inst).cloned() {
-                        match src.duplicate(name) {
+                        match src.duplicate(name, parts) {
                             Ok(copy) => {
                                 app.reload_instances();
                                 app.selected = Some(copy.id);

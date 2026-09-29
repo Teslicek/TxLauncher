@@ -1,6 +1,7 @@
 //! Single-window UI styled after Prism Launcher's Dark theme: toolbar on top, instances listed on
 //! the left, and the selected instance's pages (or the settings) filling the rest of the window.
 
+mod browse;
 mod dialogs;
 mod edit;
 mod icons;
@@ -21,7 +22,7 @@ use crate::instance::{Instance, InstanceConfig};
 use crate::java::JavaInstall;
 use crate::launch::{self, LogBuffer};
 use crate::modrinth::{SearchResponse, Version};
-use crate::mods::ModEntry;
+use crate::mods::{Icon, ModEntry};
 use crate::mojang::VersionManifest;
 use crate::net::Progress;
 
@@ -60,8 +61,28 @@ pub enum Msg {
     },
     ModsInstalled {
         inst: String,
-        project: String,
         result: Res<Vec<String>>,
+    },
+    RemoteIcon {
+        url: String,
+        icon: Option<Icon>,
+    },
+    Versions {
+        project: String,
+        result: Res<Vec<Version>>,
+    },
+    DepNames {
+        project: String,
+        names: Vec<(String, String)>,
+    },
+    Categories(Res<Vec<String>>),
+    Head {
+        uuid: String,
+        icon: Icon,
+    },
+    SkinUploaded {
+        uuid: String,
+        result: Res<Icon>,
     },
     Updates {
         inst: String,
@@ -159,12 +180,13 @@ pub struct App {
     pub updates: HashMap<String, Vec<(ModEntry, Version)>>,
     pub update_busy: HashSet<String>,
 
-    pub search_query: String,
-    pub search_for: String,
-    pub search_results: Option<Res<Arc<SearchResponse>>>,
-    pub search_generation: u64,
-    pub search_offset: u32,
-    pub installing: HashSet<String>,
+    pub browse: browse::BrowseState,
+    pub remote_icons: HashMap<String, browse::RemoteIcon>,
+    /// Textures of mod jar icons, keyed by the icon's address; the Arc keeps that address taken.
+    pub mod_icons: HashMap<usize, (Arc<Icon>, egui::TextureHandle)>,
+    /// Player heads by account uuid; None while loading.
+    heads: HashMap<String, Option<egui::TextureHandle>>,
+    pub skin_uploading: Option<String>,
 
     toasts: Vec<Toast>,
 }
@@ -210,12 +232,11 @@ impl App {
             mods_loading: HashSet::new(),
             updates: HashMap::new(),
             update_busy: HashSet::new(),
-            search_query: String::new(),
-            search_for: String::new(),
-            search_results: None,
-            search_generation: 0,
-            search_offset: 0,
-            installing: HashSet::new(),
+            browse: browse::BrowseState::default(),
+            remote_icons: HashMap::new(),
+            mod_icons: HashMap::new(),
+            heads: HashMap::new(),
+            skin_uploading: None,
             toasts: Vec::new(),
         };
         for w in warnings {
@@ -339,6 +360,96 @@ impl App {
             let msg = format!("{e:#}");
             self.toast(msg, true);
         }
+    }
+
+    /// Moves every instance of group `old` to `new`; an empty `new` removes the group.
+    pub fn rename_group(&mut self, old: &str, new: &str) {
+        let new = new.trim();
+        let ids: Vec<String> = self
+            .instances
+            .iter()
+            .filter(|i| i.cfg.group.as_deref() == Some(old))
+            .map(|i| i.id.clone())
+            .collect();
+        let target = (!new.is_empty()).then(|| new.to_string());
+        for id in ids {
+            let target = target.clone();
+            self.update_instance(&id, |c| c.group = target);
+        }
+        let was_collapsed = self.cfg.collapsed_groups.iter().any(|g| g == old);
+        self.cfg.collapsed_groups.retain(|g| g != old);
+        if was_collapsed
+            && let Some(t) = target
+            && !self.cfg.collapsed_groups.contains(&t)
+        {
+            self.cfg.collapsed_groups.push(t);
+        }
+        self.save_config();
+    }
+
+    /// The account's head as a texture, loaded in the background on first use. Offline
+    /// accounts always get Steve, as in game.
+    pub fn head(&mut self, account: &Account) -> Option<egui::TextureId> {
+        let key = if account.is_microsoft() {
+            account.uuid.as_str()
+        } else {
+            "offline"
+        };
+        if let Some(slot) = self.heads.get(key) {
+            return slot.as_ref().map(|t| t.id());
+        }
+        if !account.is_microsoft() {
+            self.set_head("offline".into(), &crate::skin::default_head());
+            return self.heads.get(key).and_then(|t| t.as_ref()).map(|t| t.id());
+        }
+        self.heads.insert(key.to_string(), None);
+        let uuid = key.to_string();
+        self.spawn(async move {
+            let icon = crate::skin::head(&uuid).await;
+            Msg::Head { uuid, icon }
+        });
+        None
+    }
+
+    fn set_head(&mut self, uuid: String, icon: &Icon) {
+        let tex = self.ctx.load_texture(
+            format!("head-{uuid}"),
+            egui::ColorImage::from_rgba_unmultiplied(icon.size, &icon.rgba),
+            // Pixel art: keep the pixels sharp when scaled up.
+            egui::TextureOptions::NEAREST,
+        );
+        self.heads.insert(uuid, Some(tex));
+    }
+
+    /// Uploads a skin for a Microsoft account, refreshing its login first if needed.
+    pub fn upload_skin(&mut self, uuid: &str, png: Vec<u8>, slim: bool) {
+        let Some(account) = self
+            .accounts
+            .accounts
+            .iter()
+            .find(|a| a.uuid == uuid)
+            .cloned()
+        else {
+            return;
+        };
+        self.skin_uploading = Some(uuid.to_string());
+        let (client_id, tx) = (self.cfg.msa_client_id.clone(), self.tx.clone());
+        let uuid = uuid.to_string();
+        self.spawn(async move {
+            let result = async {
+                let mut account = account;
+                if account.needs_refresh() {
+                    account = accounts::refresh(&client_id, &account).await?;
+                    let _ = tx.send(Msg::AccountRefreshed(account.clone()));
+                }
+                crate::skin::upload(account.access_token(), &account.uuid, png, slim).await
+            }
+            .await;
+            Msg::SkinUploaded {
+                uuid,
+                result: result.map_err(err_str),
+            }
+        });
     }
 
     pub fn running_count(&self, id: &str) -> usize {
@@ -567,26 +678,44 @@ impl App {
                 self.save_accounts();
             }
             Msg::Search { generation, result } => {
-                if generation == self.search_generation {
-                    self.search_results = Some(result.map(Arc::new));
+                if generation == self.browse.generation {
+                    self.browse.results = Some(result.map(Arc::new));
                 }
             }
             Msg::ModList { inst, mods } => {
                 self.mods_loading.remove(&inst);
                 self.mods.insert(inst, Arc::new(mods));
+                // Drop textures of icons no list refers to any more.
+                self.mod_icons.retain(|_, (icon, _)| Arc::strong_count(icon) > 1);
             }
-            Msg::ModsInstalled {
-                inst,
-                project,
-                result,
-            } => {
-                self.installing.remove(&project);
+            Msg::ModsInstalled { inst, result } => {
+                self.browse.installing = false;
                 match result {
-                    Ok(files) => self.toast(format!("Installed {}", files.join(", ")), false),
+                    Ok(files) => {
+                        if self.browse.for_inst == inst {
+                            self.browse.queue.clear();
+                        }
+                        self.toast(format!("Installed {}", files.join(", ")), false)
+                    }
                     Err(e) => self.toast(e, true),
                 }
                 if let Some(i) = self.instance(&inst).cloned() {
                     self.refresh_mods(&i);
+                }
+            }
+            Msg::RemoteIcon { url, icon } => self.remote_icon_arrived(url, icon),
+            Msg::Versions { project, result } => self.versions_arrived(project, result),
+            Msg::DepNames { project, names } => self.dep_names_arrived(project, names),
+            Msg::Categories(r) => self.browse.categories = Some(r),
+            Msg::Head { uuid, icon } => self.set_head(uuid, &icon),
+            Msg::SkinUploaded { uuid, result } => {
+                self.skin_uploading = None;
+                match result {
+                    Ok(icon) => {
+                        self.toast("Skin changed", false);
+                        self.set_head(uuid, &icon);
+                    }
+                    Err(e) => self.toast(e, true),
                 }
             }
             Msg::Updates { inst, result } => {
@@ -686,13 +815,11 @@ impl App {
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = match self.accounts.selected() {
-                    Some(a) => format!("👤  {}", a.name),
-                    None => "👤  Accounts".to_string(),
-                };
+                let selected = self.accounts.selected().cloned();
+                let head = selected.as_ref().and_then(|a| self.head(a));
                 let mut pick = None;
                 let mut manage = false;
-                ui.menu_button(label, |ui| {
+                let menu = |ui: &mut egui::Ui| {
                     ui.label(RichText::new("Default account").color(theme::DIM_TEXT));
                     for a in &self.accounts.accounts {
                         let selected = self.accounts.selected().is_some_and(|s| s.uuid == a.uuid);
@@ -711,7 +838,19 @@ impl App {
                         manage = true;
                         ui.close();
                     }
-                });
+                };
+                match (&selected, head) {
+                    (Some(a), Some(tex)) => {
+                        let img = egui::Image::new((tex, egui::vec2(18.0, 18.0)));
+                        ui.menu_image_text_button(img, &a.name, menu);
+                    }
+                    (Some(a), None) => {
+                        ui.menu_button(format!("👤  {}", a.name), menu);
+                    }
+                    (None, _) => {
+                        ui.menu_button("👤  Accounts", menu);
+                    }
+                }
                 if let Some(uuid) = pick {
                     self.accounts.selected = Some(uuid);
                     self.save_accounts();
@@ -743,6 +882,10 @@ impl App {
         let mut launch = None;
         let mut toggle_group = None;
         let mut menu_action = None;
+        let mut group_menu = None;
+        // (instance id, target group) when a dragged row is dropped.
+        let mut dropped: Option<(String, Option<String>)> = None;
+        let dragging = egui::DragAndDrop::payload::<DragInst>(ui.ctx());
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
@@ -758,6 +901,17 @@ impl App {
                             egui::Sense::click(),
                         );
                         let painter = ui.painter_at(rect);
+                        if resp.dnd_hover_payload::<DragInst>().is_some() {
+                            painter.rect_stroke(
+                                rect.shrink(1.0),
+                                2.0,
+                                egui::Stroke::new(1.5, theme::HIGHLIGHT),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if let Some(p) = resp.dnd_release_payload::<DragInst>() {
+                            dropped = Some((p.0.clone(), Some(name.clone())));
+                        }
                         let arrow = if collapsed { "⏵" } else { "⏷" };
                         let text = painter.text(
                             egui::pos2(rect.left() + 4.0, rect.center().y),
@@ -778,6 +932,20 @@ impl App {
                         if resp.clicked() {
                             toggle_group = Some(name.clone());
                         }
+                        resp.context_menu(|ui| {
+                            if ui.button("Rename group...").clicked() {
+                                group_menu = Some((name.clone(), true));
+                                ui.close();
+                            }
+                            if ui
+                                .button("Remove group")
+                                .on_hover_text("The instances stay, they just leave the group.")
+                                .clicked()
+                            {
+                                group_menu = Some((name.clone(), false));
+                                ui.close();
+                            }
+                        });
                     }
                     if collapsed {
                         continue;
@@ -785,6 +953,20 @@ impl App {
                     for &i in list {
                         let inst = self.instances[i].clone();
                         let resp = self.list_row(ui, &inst);
+                        resp.dnd_set_drag_payload(DragInst(inst.id.clone()));
+                        if dragging.as_ref().is_some_and(|d| d.0 != inst.id)
+                            && resp.dnd_hover_payload::<DragInst>().is_some()
+                        {
+                            ui.painter().rect_stroke(
+                                resp.rect.shrink(1.0),
+                                2.0,
+                                egui::Stroke::new(1.5, theme::HIGHLIGHT),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if let Some(p) = resp.dnd_release_payload::<DragInst>() {
+                            dropped = Some((p.0.clone(), group.clone()));
+                        }
                         if resp.clicked() {
                             select = Some(inst.id.clone());
                         }
@@ -804,8 +986,60 @@ impl App {
                     ui.add_space(20.0);
                     ui.label(RichText::new("  No instances yet.").color(theme::DIM_TEXT));
                 }
+                // The free space below the list takes drops that remove the group.
+                let (rect, resp) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), ui.available_height().max(48.0)),
+                    egui::Sense::hover(),
+                );
+                if dragging.is_some() && resp.dnd_hover_payload::<DragInst>().is_some() {
+                    ui.painter().text(
+                        rect.center_top() + egui::vec2(0.0, 16.0),
+                        egui::Align2::CENTER_CENTER,
+                        "Drop here to remove from group",
+                        egui::FontId::proportional(12.0),
+                        theme::HIGHLIGHT,
+                    );
+                }
+                if let Some(p) = resp.dnd_release_payload::<DragInst>() {
+                    dropped = Some((p.0.clone(), None));
+                }
             });
 
+        // Name of the dragged instance follows the pointer.
+        if let Some(d) = &dragging
+            && let Some(pos) = ui.ctx().pointer_interact_pos()
+            && let Some(inst) = self.instance(&d.0)
+        {
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip,
+                egui::Id::new("drag_inst"),
+            ));
+            let galley = painter.layout_no_wrap(
+                inst.cfg.name.clone(),
+                egui::FontId::proportional(13.0),
+                theme::TEXT,
+            );
+            let r =
+                egui::Rect::from_min_size(pos + egui::vec2(12.0, 8.0), galley.size()).expand(4.0);
+            painter.rect_filled(r, 3.0, Color32::from_gray(45));
+            painter.galley(r.min + egui::vec2(4.0, 4.0), galley, theme::TEXT);
+        }
+
+        if let Some((id, group)) = dropped
+            && self.instance(&id).is_some_and(|i| i.cfg.group != group)
+        {
+            self.update_instance(&id, |c| c.group = group);
+        }
+        match group_menu {
+            Some((old, true)) => {
+                self.dialog = Some(dialogs::Dialog::RenameGroup {
+                    new: old.clone(),
+                    old,
+                })
+            }
+            Some((old, false)) => self.rename_group(&old, ""),
+            None => {}
+        }
         if let Some(g) = toggle_group {
             if let Some(pos) = self.cfg.collapsed_groups.iter().position(|x| *x == g) {
                 self.cfg.collapsed_groups.remove(pos);
@@ -826,8 +1060,10 @@ impl App {
     }
 
     fn list_row(&mut self, ui: &mut egui::Ui, inst: &Instance) -> egui::Response {
-        let (rect, resp) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 42.0), egui::Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 42.0),
+            egui::Sense::click_and_drag(),
+        );
         let selected =
             self.selected.as_deref() == Some(inst.id.as_str()) && self.view == View::Instance;
         let painter = ui.painter_at(rect);
@@ -928,6 +1164,7 @@ impl App {
                 self.dialog = Some(dialogs::Dialog::Copy {
                     inst: id.to_string(),
                     name: format!("{} (copy)", inst.cfg.name),
+                    parts: crate::instance::CopyParts::default(),
                 })
             }
             Action::Delete => {
@@ -983,6 +1220,9 @@ impl App {
         ctx.request_repaint_after(Duration::from_millis(500));
     }
 }
+
+/// Drag-and-drop payload: the id of an instance being dragged to another group.
+struct DragInst(String);
 
 #[derive(Clone)]
 pub enum Action {
