@@ -1,48 +1,123 @@
-//! HTTP on top of ureq (blocking, one shared connection pool). Everything here blocks; the UI
-//! calls it from job threads (`App::spawn`) so it never waits on a socket.
+//! HTTP: WinHTTP on Windows, ureq on the Linux development build. Everything here blocks; the
+//! UI calls it from job threads (`App::spawn`) so it never waits on a socket.
 
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::paths;
 
-/// HTTP/1.1 does one request per connection at a time, so parallelism comes from connections.
+#[cfg(not(windows))]
+#[path = "net_ureq.rs"]
+mod backend;
+#[cfg(windows)]
+#[path = "net_winhttp.rs"]
+mod backend;
+
+/// Download threads; each keeps its own connection busy.
 const PARALLEL_DOWNLOADS: usize = 64;
 /// Upper bound for JSON/text replies (the biggest, Mojang's version manifest, is ~1 MB).
 const MAX_BODY: u64 = 64 * 1024 * 1024;
 
-fn agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        let config = ureq::Agent::config_builder()
-            .user_agent(format!(
-                "Teslicek/{}/{}",
-                paths::APP_NAME,
-                paths::APP_VERSION
-            ))
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_recv_response(Some(Duration::from_secs(30)))
-            .timeout_recv_body(Some(Duration::from_secs(300)))
-            // Status codes are handled by the callers, which need the body of error replies.
-            .http_status_as_error(false)
-            .max_idle_connections(PARALLEL_DOWNLOADS)
-            .max_idle_connections_per_host(PARALLEL_DOWNLOADS);
-        // Windows: SChannel with the system certificate store, like browsers use, so antivirus
-        // HTTPS scanning and company proxies keep working.
-        #[cfg(windows)]
-        let config = config.tls_config(
-            ureq::tls::TlsConfig::builder()
-                .provider(ureq::tls::TlsProvider::NativeTls)
-                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                .build(),
-        );
-        config.build().into()
-    })
+fn user_agent() -> String {
+    format!("Teslicek/{}/{}", paths::APP_NAME, paths::APP_VERSION)
+}
+
+/// What the backends are asked to send.
+struct Request<'a> {
+    post: bool,
+    url: &'a str,
+    headers: Vec<(&'static str, String)>,
+    body: &'a [u8],
+}
+
+/// A request that got no HTTP reply.
+#[derive(Debug)]
+struct TransportError {
+    kind: ErrorKind,
+    text: String,
+    /// A reused connection the server had already closed; a GET can simply be sent again.
+    stale: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ErrorKind {
+    Unreachable,
+    Tls,
+    Other,
+}
+
+/// The parts of an http(s) URL a connection needs.
+#[derive(Debug, PartialEq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct Url {
+    secure: bool,
+    host: String,
+    port: u16,
+    /// Path and query, starting with '/'.
+    path: String,
+}
+
+impl Url {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn parse(url: &str) -> Option<Url> {
+        let (scheme, rest) = url.split_once("://")?;
+        let secure = match scheme.to_ascii_lowercase().as_str() {
+            "https" => true,
+            "http" => false,
+            _ => return None,
+        };
+        let rest = rest.split('#').next().unwrap_or(rest);
+        let split = rest.find(['/', '?']).unwrap_or(rest.len());
+        let (authority, path) = rest.split_at(split);
+        // No user:password@ in any URL this launcher uses.
+        if authority.is_empty() || authority.contains('@') {
+            return None;
+        }
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((h, p)) if !h.is_empty() && !p.contains(']') => (h, p.parse().ok()?),
+            _ => (authority, if secure { 443 } else { 80 }),
+        };
+        let path = match path {
+            "" => "/".to_string(),
+            p if p.starts_with('?') => format!("/{p}"),
+            p => p.to_string(),
+        };
+        Some(Url {
+            secure,
+            host: host.to_string(),
+            port,
+            path,
+        })
+    }
+}
+
+/// application/x-www-form-urlencoded.
+fn form_encode(fields: &[(&str, String)]) -> String {
+    fn enc(s: &str, out: &mut String) {
+        for b in s.bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(b as char)
+                }
+                _ => out.push_str(&format!("%{b:02X}")),
+            }
+        }
+    }
+    let mut out = String::new();
+    for (i, (k, v)) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        enc(k, &mut out);
+        out.push('=');
+        enc(v, &mut out);
+    }
+    out
 }
 
 /// A failed request, kept separate so `describe` can explain it in plain words.
@@ -75,31 +150,23 @@ impl std::fmt::Display for HttpError {
 impl std::error::Error for HttpError {}
 
 impl HttpError {
-    fn from_ureq(url: &str, e: ureq::Error) -> Self {
-        let text = e.to_string();
-        let kind = match e {
-            ureq::Error::StatusCode(code) => HttpErrorKind::Status(code),
-            ureq::Error::HostNotFound
-            | ureq::Error::ConnectionFailed
-            | ureq::Error::Timeout(_)
-            | ureq::Error::Io(_)
-            | ureq::Error::BodyStalled
-            | ureq::Error::ConnectProxyFailed(_) => HttpErrorKind::Unreachable(text),
-            ureq::Error::Tls(_) => HttpErrorKind::Tls(text),
-            #[cfg(not(windows))]
-            ureq::Error::Rustls(_) => HttpErrorKind::Tls(text),
-            // SChannel failures come through as generic errors; recognise them by their text.
-            _ if ["certificate", "tls", "ssl", "schannel"]
-                .iter()
-                .any(|w| text.to_lowercase().contains(w)) =>
-            {
-                HttpErrorKind::Tls(text)
-            }
-            _ => HttpErrorKind::Other(text),
+    fn transport(url: &str, e: TransportError) -> Self {
+        let kind = match e.kind {
+            ErrorKind::Unreachable => HttpErrorKind::Unreachable(e.text),
+            ErrorKind::Tls => HttpErrorKind::Tls(e.text),
+            ErrorKind::Other => HttpErrorKind::Other(e.text),
         };
         Self {
             url: url.to_string(),
             kind,
+        }
+    }
+
+    /// The connection broke while the body was being read.
+    fn body(url: &str, e: std::io::Error) -> Self {
+        Self {
+            url: url.to_string(),
+            kind: HttpErrorKind::Unreachable(e.to_string()),
         }
     }
 
@@ -155,80 +222,59 @@ impl Response {
     }
 }
 
-/// True for errors from reusing a pooled connection the server had already closed.
-fn stale_connection(e: &ureq::Error) -> bool {
-    match e {
-        ureq::Error::Io(io) => {
-            matches!(
-                io.kind(),
-                std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::ConnectionAborted
-                    | std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::UnexpectedEof
-            ) || io.to_string().contains("Peer disconnected")
-        }
-        _ => false,
-    }
-}
-
 fn send_blocking(post: bool, url: &str, bearer: Option<&str>, body: Body) -> Result<Response> {
+    let mut headers = Vec::new();
+    if let Some(t) = bearer {
+        headers.push(("Authorization", format!("Bearer {t}")));
+    }
+    let bytes: Vec<u8> = match body {
+        Body::Empty => Vec::new(),
+        Body::Json(v) => {
+            headers.push(("Content-Type", "application/json".into()));
+            v.to_string().into_bytes()
+        }
+        Body::Form(fields) => {
+            headers.push(("Content-Type", "application/x-www-form-urlencoded".into()));
+            form_encode(&fields).into_bytes()
+        }
+        Body::Raw {
+            content_type,
+            bytes,
+        } => {
+            headers.push(("Content-Type", content_type));
+            bytes
+        }
+    };
+    let req = Request {
+        post,
+        url,
+        headers,
+        body: &bytes,
+    };
     // GETs are retried when a kept-alive connection turns out to be closed; the pool can hold
     // several of those after a pause, so up to three tries. POSTs are sent once.
     let mut tries = 0;
-    loop {
+    let (status, reader) = loop {
         tries += 1;
-        match send_once(post, url, bearer, &body) {
-            Err(e) if !post && tries < 3 && stale_connection(&e) => continue,
-            Err(e) => return Err(HttpError::from_ureq(url, e).into()),
-            Ok((status, body)) => {
-                return Ok(Response {
-                    status,
-                    body,
-                    url: url.to_string(),
-                });
-            }
+        match backend::open(&req) {
+            Err(e) if !post && tries < 3 && e.stale => continue,
+            Err(e) => return Err(HttpError::transport(url, e).into()),
+            Ok(r) => break r,
         }
-    }
-}
-
-fn send_once(
-    post: bool,
-    url: &str,
-    bearer: Option<&str>,
-    body: &Body,
-) -> Result<(u16, Vec<u8>), ureq::Error> {
-    let auth = bearer.map(|t| format!("Bearer {t}"));
-    let result = if post {
-        let mut req = agent().post(url);
-        if let Some(a) = &auth {
-            req = req.header("Authorization", a);
-        }
-        match body {
-            Body::Json(v) => req
-                .header("Content-Type", "application/json")
-                .send(v.to_string().as_bytes()),
-            Body::Form(fields) => req.send_form(fields.iter().map(|(k, v)| (*k, v.as_str()))),
-            Body::Raw {
-                content_type,
-                bytes,
-            } => req.header("Content-Type", content_type).send(&bytes[..]),
-            Body::Empty => req.send_empty(),
-        }
-    } else {
-        let mut req = agent().get(url);
-        if let Some(a) = &auth {
-            req = req.header("Authorization", a);
-        }
-        req.call()
     };
-    let mut resp = result?;
-    let status = resp.status().as_u16();
-    let body = resp
-        .body_mut()
-        .with_config()
-        .limit(MAX_BODY)
-        .read_to_vec()?;
-    Ok((status, body))
+    let mut body = Vec::new();
+    reader
+        .take(MAX_BODY + 1)
+        .read_to_end(&mut body)
+        .map_err(|e| HttpError::body(url, e))?;
+    if body.len() as u64 > MAX_BODY {
+        bail!("{url}: reply is larger than {} MiB", MAX_BODY >> 20);
+    }
+    Ok(Response {
+        status,
+        body,
+        url: url.to_string(),
+    })
 }
 
 /// Sends a request on the blocking pool. Non-2xx replies are returned, not treated as errors.
@@ -475,11 +521,13 @@ fn try_download(d: &Dl) -> Result<()> {
     tmp.push(".part");
     let tmp = PathBuf::from(tmp);
 
-    let mut resp = agent()
-        .get(&d.url)
-        .call()
-        .map_err(|e| HttpError::from_ureq(&d.url, e))?;
-    let status = resp.status().as_u16();
+    let get = Request {
+        post: false,
+        url: &d.url,
+        headers: Vec::new(),
+        body: &[],
+    };
+    let (status, mut reader) = backend::open(&get).map_err(|e| HttpError::transport(&d.url, e))?;
     if !(200..300).contains(&status) {
         return Err(HttpError {
             url: d.url.clone(),
@@ -487,7 +535,6 @@ fn try_download(d: &Dl) -> Result<()> {
         }
         .into());
     }
-    let mut reader = resp.body_mut().as_reader();
     let mut file = std::io::BufWriter::with_capacity(
         64 * 1024,
         std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?,
@@ -495,10 +542,9 @@ fn try_download(d: &Dl) -> Result<()> {
     let mut hasher = crate::hash::Sha1::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let n = reader.read(&mut buf).map_err(|e| HttpError {
-            url: d.url.clone(),
-            kind: HttpErrorKind::Unreachable(e.to_string()),
-        })?;
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| HttpError::body(&d.url, e))?;
         if n == 0 {
             break;
         }
@@ -526,6 +572,223 @@ fn try_download(d: &Dl) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufRead;
+    use std::net::TcpListener;
+
+    #[test]
+    fn parses_urls() {
+        let u = |s| Url::parse(s);
+        assert_eq!(
+            u("https://api.modrinth.com/v2/search?q=a b#x"),
+            Some(Url {
+                secure: true,
+                host: "api.modrinth.com".into(),
+                port: 443,
+                path: "/v2/search?q=a b".into()
+            })
+        );
+        assert_eq!(u("http://127.0.0.1:8080").unwrap().path, "/");
+        assert_eq!(u("http://127.0.0.1:8080").unwrap().port, 8080);
+        assert_eq!(u("HTTP://h?x=1").unwrap().path, "/?x=1");
+        assert_eq!(u("ftp://h/"), None);
+        assert_eq!(u("https://user:pw@h/"), None);
+        assert_eq!(u("https://h:notaport/"), None);
+        assert_eq!(u("https:///x"), None);
+    }
+
+    #[test]
+    fn encodes_forms() {
+        assert_eq!(
+            form_encode(&[
+                ("client_id", "a b".into()),
+                ("scope", "XboxLive.signin offline_access&x=1".into())
+            ]),
+            "client_id=a%20b&scope=XboxLive.signin%20offline_access%26x%3D1"
+        );
+    }
+
+    /// A tiny HTTP/1.1 server for the transport tests: one request per connection.
+    fn server() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut r = std::io::BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    r.read_line(&mut line).unwrap();
+                    let path = line.split(' ').nth(1).unwrap_or("/").to_string();
+                    let mut headers = Vec::new();
+                    loop {
+                        let mut h = String::new();
+                        r.read_line(&mut h).unwrap();
+                        if h.trim().is_empty() {
+                            break;
+                        }
+                        let (k, v) = h.split_once(':').unwrap();
+                        headers.push((k.trim().to_lowercase(), v.trim().to_string()));
+                    }
+                    let header = |n: &str| {
+                        headers
+                            .iter()
+                            .find(|(k, _)| k == n)
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_default()
+                    };
+                    let len: usize = header("content-length").parse().unwrap_or(0);
+                    let mut body = vec![0; len];
+                    r.read_exact(&mut body).unwrap();
+                    let (status, extra, reply): (&str, String, Vec<u8>) = match path.as_str() {
+                        "/json" => ("200 OK", String::new(), br#"{"a":1}"#.to_vec()),
+                        "/missing" => ("404 Not Found", String::new(), b"nope".to_vec()),
+                        "/redirect" => ("302 Found", "Location: /json\r\n".into(), Vec::new()),
+                        "/echo" => (
+                            "200 OK",
+                            String::new(),
+                            serde_json::json!({
+                                "type": header("content-type"),
+                                "auth": header("authorization"),
+                                "agent": header("user-agent"),
+                                "body": String::from_utf8_lossy(&body),
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        ),
+                        "/gzip" if header("accept-encoding").contains("gzip") => {
+                            let mut gz = flate2::write::GzEncoder::new(
+                                Vec::new(),
+                                flate2::Compression::fast(),
+                            );
+                            gz.write_all(b"compressed text").unwrap();
+                            (
+                                "200 OK",
+                                "Content-Encoding: gzip\r\n".into(),
+                                gz.finish().unwrap(),
+                            )
+                        }
+                        "/gzip" => ("200 OK", String::new(), b"compressed text".to_vec()),
+                        "/big" => ("200 OK", String::new(), big()),
+                        _ => ("500 Internal Server Error", String::new(), Vec::new()),
+                    };
+                    let mut s = stream;
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n",
+                        reply.len()
+                    );
+                    let _ = s.write_all(&reply);
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn big() -> Vec<u8> {
+        (0..3_000_000u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 24) as u8)
+            .collect()
+    }
+
+    #[test]
+    fn transport() {
+        let base = server();
+        let v: serde_json::Value = get_json(&format!("{base}/json")).unwrap();
+        assert_eq!(v["a"], 1);
+        let v: serde_json::Value = get_json(&format!("{base}/redirect")).unwrap();
+        assert_eq!(v["a"], 1, "redirects are followed");
+
+        let r = send(false, format!("{base}/missing"), None, Body::Empty).unwrap();
+        assert_eq!((r.status, r.text().as_str()), (404, "nope"));
+        let e = get_json::<serde_json::Value>(&format!("{base}/missing")).unwrap_err();
+        assert!(describe(&e).contains("404"), "{}", describe(&e));
+
+        let r = send(
+            true,
+            format!("{base}/echo"),
+            Some("tok".into()),
+            Body::Form(vec![("a", "x y".into()), ("b", "1&2".into())]),
+        )
+        .unwrap();
+        let v: serde_json::Value = r.json().unwrap();
+        assert_eq!(v["type"], "application/x-www-form-urlencoded");
+        assert_eq!(v["auth"], "Bearer tok");
+        assert_eq!(v["body"], "a=x%20y&b=1%262");
+        assert!(v["agent"].as_str().unwrap().starts_with("Teslicek/"));
+        let v: serde_json::Value =
+            post_json(&format!("{base}/echo"), serde_json::json!({"k": "v"})).unwrap();
+        assert_eq!(v["type"], "application/json");
+        assert_eq!(v["body"], r#"{"k":"v"}"#);
+
+        let r = send(false, format!("{base}/gzip"), None, Body::Empty).unwrap();
+        assert_eq!(r.text(), "compressed text");
+
+        let dir = std::env::temp_dir().join(format!("tx-net-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = big();
+        let sha1 = crate::util::hex(&{
+            let mut h = crate::hash::Sha1::new();
+            h.update(&data);
+            h.finish()
+        });
+        let file = dir.join("a/big.bin");
+        download_one(&Dl::new(
+            format!("{base}/big"),
+            file.clone(),
+            Some(sha1),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), data);
+        let bad = Dl::new(
+            format!("{base}/big"),
+            dir.join("bad.bin"),
+            Some("00".repeat(20)),
+            None,
+        );
+        let e = download_one(&bad).unwrap_err();
+        assert!(format!("{e:#}").contains("corrupted"));
+        assert!(!dir.join("bad.bin").exists() && !dir.join("bad.bin.part").exists());
+        let e = download_one(&Dl::new(
+            format!("{base}/missing"),
+            dir.join("m"),
+            None,
+            None,
+        ))
+        .unwrap_err();
+        assert!(describe(&e).contains("404"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unreachable_is_explained() {
+        // Bind and drop to get a port nothing listens on.
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let e = get_json::<serde_json::Value>(&format!("http://127.0.0.1:{port}/")).unwrap_err();
+        assert!(
+            describe(&e).starts_with("Can't reach 127.0.0.1."),
+            "{}",
+            describe(&e)
+        );
+    }
+
+    /// Needs internet access; run with --ignored.
+    #[test]
+    #[ignore]
+    fn real_https() {
+        let r = send(
+            false,
+            "https://raw.githubusercontent.com/rust-lang/rust/master/README.md",
+            None,
+            Body::Empty,
+        )
+        .unwrap();
+        assert_eq!(r.status, 200);
+        assert!(r.text().contains("Rust"));
+    }
 
     #[test]
     fn describes_http_errors() {

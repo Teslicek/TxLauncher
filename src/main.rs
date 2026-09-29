@@ -3,6 +3,7 @@
 mod accounts;
 mod config;
 mod fabric;
+mod fonts;
 mod hash;
 mod icon_art;
 mod instance;

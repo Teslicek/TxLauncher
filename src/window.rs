@@ -57,6 +57,7 @@ pub fn run(options: Options) -> Result<()> {
         .context("can't open a window")?;
     let proxy = event_loop.create_proxy();
     let ctx = egui::Context::default();
+    ctx.set_fonts(crate::fonts::definitions().map_err(anyhow::Error::msg)?);
     let wake = std::sync::Mutex::new(proxy.clone());
     // Job threads call request_repaint; this turns that into a wake-up of the event loop.
     ctx.set_request_repaint_callback(move |info| {
