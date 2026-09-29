@@ -438,11 +438,46 @@ impl Dl {
     }
 }
 
+/// The downloads whose file is missing or wrong. Checked on several threads: a launch looks at
+/// thousands of files, and "Repair" hashes all of them.
+fn still_needed(list: Vec<Dl>, verify: bool) -> Vec<Dl> {
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(2, 16)
+        .min(list.len().div_ceil(64).max(1));
+    if threads == 1 {
+        return list.into_iter().filter(|d| d.needed(verify)).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let flags: Vec<std::sync::atomic::AtomicBool> =
+        list.iter().map(|_| Default::default()).collect();
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                // Small batches keep threads busy when a few files are much larger than the rest.
+                loop {
+                    let start = next.fetch_add(16, Ordering::Relaxed);
+                    if start >= list.len() {
+                        break;
+                    }
+                    for i in start..(start + 16).min(list.len()) {
+                        flags[i].store(list[i].needed(verify), Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    list.into_iter()
+        .zip(flags)
+        .filter_map(|(d, f)| f.into_inner().then_some(d))
+        .collect()
+}
+
 pub fn download_many(list: Vec<Dl>, progress: &Progress, verify: bool) -> Result<()> {
     let mut needed = list;
     needed.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     needed.dedup_by(|a, b| a.path == b.path);
-    needed.retain(|d| d.needed(verify));
+    let needed = still_needed(needed, verify);
     progress.done.store(0, Ordering::Relaxed);
     progress.total.store(needed.len() as u64, Ordering::Relaxed);
     if needed.is_empty() {
@@ -773,6 +808,83 @@ mod tests {
             "{}",
             describe(&e)
         );
+    }
+
+    #[test]
+    fn checks_existing_files() {
+        let dir = std::env::temp_dir().join(format!("tx-need-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut list = Vec::new();
+        for i in 0..300u32 {
+            let data = i.to_le_bytes().repeat(i as usize % 7 + 1);
+            let path = dir.join(format!("{i}"));
+            let sha1 = crate::util::hex(&crate::hash::sha1(&data));
+            // Every 3rd file is missing, every 5th has the wrong content (same size).
+            if i % 3 != 0 {
+                let mut written = data.clone();
+                if i % 5 == 0 {
+                    written[0] ^= 1;
+                }
+                std::fs::write(&path, written).unwrap();
+            }
+            list.push(Dl::new(
+                "http://x",
+                path,
+                Some(sha1),
+                Some(data.len() as u64),
+            ));
+        }
+        let expect = |verify: bool| -> Vec<PathBuf> {
+            list.iter()
+                .filter(|d| d.needed(verify))
+                .map(|d| d.path.clone())
+                .collect()
+        };
+        for verify in [false, true] {
+            let got: Vec<PathBuf> = still_needed(list.clone(), verify)
+                .into_iter()
+                .map(|d| d.path)
+                .collect();
+            assert_eq!(got, expect(verify), "verify={verify}");
+        }
+        assert_eq!(still_needed(list.clone(), false).len(), 100);
+        // 100 missing, plus the 40 wrong ones that exist (multiples of 5 but not of 3).
+        assert_eq!(still_needed(list, true).len(), 140);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Time for the launch check over asset-like files, one thread vs several.
+    /// cargo test --release launch_check_speed -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn launch_check_speed() {
+        let dir = std::env::temp_dir().join(format!("tx-needspeed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = vec![7u8; 150_000];
+        let sha1 = crate::util::hex(&crate::hash::sha1(&data));
+        let list: Vec<Dl> = (0..4000)
+            .map(|i| {
+                let path = dir.join(format!("{i}"));
+                std::fs::write(&path, &data).unwrap();
+                Dl::new(
+                    "http://x",
+                    path,
+                    Some(sha1.clone()),
+                    Some(data.len() as u64),
+                )
+            })
+            .collect();
+        for verify in [false, true] {
+            let t = std::time::Instant::now();
+            let serial = list.iter().filter(|d| d.needed(verify)).count();
+            let one = t.elapsed();
+            let t = std::time::Instant::now();
+            let parallel = still_needed(list.clone(), verify).len();
+            let many = t.elapsed();
+            assert_eq!((serial, parallel), (0, 0));
+            println!("verify={verify}: one thread {one:?}, parallel {many:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Needs internet access; run with --ignored.

@@ -85,34 +85,115 @@ impl Sha1 {
     }
 }
 
+// The last rounds store schedule words that are never read again.
+#[allow(unused_assignments)]
 fn compress_soft(state: &mut [u32; 5], block: &[u8]) {
-    let mut w = [0u32; 80];
+    let mut w = [0u32; 16];
     for (i, c) in block.chunks_exact(4).enumerate() {
         w[i] = u32::from_be_bytes(c.try_into().unwrap());
     }
-    for i in 16..80 {
-        w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-    }
     let [mut a, mut b, mut c, mut d, mut e] = *state;
-    for (i, &wi) in w.iter().enumerate() {
-        let (f, k) = match i {
-            0..20 => ((b & c) | (!b & d), 0x5A827999),
-            20..40 => (b ^ c ^ d, 0x6ED9EBA1),
-            40..60 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
-            _ => (b ^ c ^ d, 0xCA62C1D6),
+    // Fully unrolled, with the message schedule kept in a 16-word ring and computed as the
+    // rounds need it; the variables rotate by name instead of being moved.
+    macro_rules! r {
+        ($i:expr, $a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:expr, $k:expr) => {
+            let wi = if $i < 16 {
+                w[$i & 15]
+            } else {
+                let x = (w[($i + 13) & 15] ^ w[($i + 8) & 15] ^ w[($i + 2) & 15] ^ w[$i & 15])
+                    .rotate_left(1);
+                w[$i & 15] = x;
+                x
+            };
+            $e = $e
+                .wrapping_add($a.rotate_left(5))
+                .wrapping_add($f)
+                .wrapping_add($k)
+                .wrapping_add(wi);
+            $b = $b.rotate_left(30);
         };
-        let t = a
-            .rotate_left(5)
-            .wrapping_add(f)
-            .wrapping_add(e)
-            .wrapping_add(k)
-            .wrapping_add(wi);
-        e = d;
-        d = c;
-        c = b.rotate_left(30);
-        b = a;
-        a = t;
     }
+    macro_rules! five {
+        ($i:expr, $k:expr, |$x:ident, $y:ident, $z:ident| $f:expr) => {
+            r!(
+                $i,
+                a,
+                b,
+                c,
+                d,
+                e,
+                {
+                    let ($x, $y, $z) = (b, c, d);
+                    $f
+                },
+                $k
+            );
+            r!(
+                $i + 1,
+                e,
+                a,
+                b,
+                c,
+                d,
+                {
+                    let ($x, $y, $z) = (a, b, c);
+                    $f
+                },
+                $k
+            );
+            r!(
+                $i + 2,
+                d,
+                e,
+                a,
+                b,
+                c,
+                {
+                    let ($x, $y, $z) = (e, a, b);
+                    $f
+                },
+                $k
+            );
+            r!(
+                $i + 3,
+                c,
+                d,
+                e,
+                a,
+                b,
+                {
+                    let ($x, $y, $z) = (d, e, a);
+                    $f
+                },
+                $k
+            );
+            r!(
+                $i + 4,
+                b,
+                c,
+                d,
+                e,
+                a,
+                {
+                    let ($x, $y, $z) = (c, d, e);
+                    $f
+                },
+                $k
+            );
+        };
+    }
+    macro_rules! twenty {
+        ($i:expr, $k:expr, |$x:ident, $y:ident, $z:ident| $f:expr) => {
+            five!($i, $k, |$x, $y, $z| $f);
+            five!($i + 5, $k, |$x, $y, $z| $f);
+            five!($i + 10, $k, |$x, $y, $z| $f);
+            five!($i + 15, $k, |$x, $y, $z| $f);
+        };
+    }
+    twenty!(0, 0x5A827999u32, |x, y, z| z ^ (x & (y ^ z)));
+    twenty!(20, 0x6ED9EBA1u32, |x, y, z| x ^ y ^ z);
+    twenty!(40, 0x8F1BBCDCu32, |x, y, z| (x & y) | (z & (x | y)));
+    twenty!(60, 0xCA62C1D6u32, |x, y, z| x ^ y ^ z);
     for (s, v) in state.iter_mut().zip([a, b, c, d, e]) {
         *s = s.wrapping_add(v);
     }
