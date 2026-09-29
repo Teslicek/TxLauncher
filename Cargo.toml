@@ -23,11 +23,23 @@ serde_json = "1.0.151"
 ab_glyph = "0.2"
 
 [profile.release]
-opt-level = 3
+# Optimized for size. Measured against opt-level 3: SHA-1 and JSON within run-to-run noise
+# (cargo test --release hot_paths -- --ignored --nocapture), UI frames ~1.2 ms either way.
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Decompression runs at half speed when size-optimized, so it keeps full optimization.
+[profile.release.package.zlib-rs]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.crc32fast]
+opt-level = 3
+[profile.release.package.fdeflate]
+opt-level = 3
 
 # Dependencies are optimized even in debug builds so hashing and zip reads stay fast while developing.
 [profile.dev.package."*"]
