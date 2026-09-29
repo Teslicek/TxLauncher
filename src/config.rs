@@ -36,7 +36,11 @@ impl Default for Config {
 
 impl Config {
     pub fn load() -> Self {
-        util::read_json(&paths::config_file()).unwrap_or_default()
+        Self::load_checked().0
+    }
+    /// Like `load`, plus a warning when the file was damaged.
+    pub fn load_checked() -> (Self, Option<String>) {
+        util::load_or_default(&paths::config_file())
     }
     pub fn save(&self) -> anyhow::Result<()> {
         util::write_json(&paths::config_file(), self)

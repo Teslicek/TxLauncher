@@ -11,7 +11,7 @@ use super::{Action, App, Msg, err_str, theme};
 use crate::fabric::LoaderInfo;
 use crate::instance::{Instance, Loader};
 use crate::launch::{self, Level};
-use crate::{modrinth, util};
+use crate::{modrinth, util, validate};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EditPage {
@@ -516,6 +516,8 @@ fn mods_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
         app.refresh_mods(inst);
     }
     let busy = app.update_busy.contains(&inst.id);
+    // A running game keeps its mod jars open (and locked on Windows).
+    let running = app.running_count(&inst.id) > 0;
     let list = app.mods.get(&inst.id).cloned().unwrap_or_default();
     let edit = &mut app.edit;
     let selected: Vec<_> = list
@@ -532,9 +534,9 @@ fn mods_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
             for (label, key, enabled) in [
                 ("Download mods", "download", true),
                 ("Add file", "add", true),
-                ("Remove", "remove", !selected.is_empty()),
-                ("Enable", "enable", !selected.is_empty()),
-                ("Disable", "disable", !selected.is_empty()),
+                ("Remove", "remove", !running && !selected.is_empty()),
+                ("Enable", "enable", !running && !selected.is_empty()),
+                ("Disable", "disable", !running && !selected.is_empty()),
                 ("View folder", "folder", true),
                 ("Check for updates", "check", !busy && !list.is_empty()),
                 ("Refresh", "refresh", true),
@@ -545,6 +547,12 @@ fn mods_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
             }
             if busy || app.mods_loading.contains(&inst.id) {
                 ui.spinner();
+            }
+            if running {
+                ui.label(
+                    RichText::new("Close the game to remove, enable or disable mods.")
+                        .color(theme::DIM_TEXT),
+                );
             }
         });
 
@@ -564,7 +572,7 @@ fn mods_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
                         ui.label(format!("and {} more", updates.len() - 6));
                     }
                     if ui
-                        .add_enabled(!busy, egui::Button::new("Update all"))
+                        .add_enabled(!busy && !running, egui::Button::new("Update all"))
                         .clicked()
                     {
                         action = Some("update");
@@ -637,7 +645,12 @@ fn mods_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
                                     let on_box = resp
                                         .interact_pointer_pos()
                                         .is_some_and(|pos| pos.x < resp.rect.left() + 28.0);
-                                    if on_box {
+                                    if on_box && running {
+                                        toggle_error = Some(
+                                            "Close the game before enabling or disabling mods."
+                                                .into(),
+                                        );
+                                    } else if on_box {
                                         if let Err(e) = crate::mods::set_enabled(m, !m.enabled) {
                                             toggle_error = Some(format!("{e:#}"));
                                         }
@@ -1023,6 +1036,20 @@ fn log_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
     let session = edit
         .log_run
         .and_then(|r| app.sessions.iter().find(|s| s.run == r));
+    if let Some(err) = session.and_then(|s| s.error.as_ref()) {
+        egui::Frame::new()
+            .fill(Color32::from_rgb(70, 30, 30))
+            .stroke(egui::Stroke::new(1.0, theme::ERROR))
+            .inner_margin(8)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(RichText::new(format!("⚠ {err}")).color(Color32::WHITE))
+                        .wrap(),
+                );
+            });
+        ui.add_space(4.0);
+    }
     let filter = edit.log_filter.to_lowercase();
     let lines: Vec<(String, Level)> = match session {
         Some(s) => s
@@ -1204,6 +1231,8 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
     let global = (app.cfg.min_memory_mb, app.cfg.max_memory_mb);
     let mut cfg = inst.cfg.clone();
     let mut action = None;
+    let mut browse_java = None;
+    let total_ram = app.total_ram;
     egui::ScrollArea::vertical().show(ui, |ui| {
         ui.label(RichText::new("Java").strong());
         egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -1241,10 +1270,8 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
                                     );
                                 }
                             });
-                        if ui.button("Browse...").clicked()
-                            && let Some(p) = rfd::FileDialog::new().pick_file()
-                        {
-                            cfg.java_path = Some(p);
+                        if ui.button("Browse...").clicked() {
+                            browse_java = pick_java_file();
                         }
                     });
                     ui.end_row();
@@ -1285,9 +1312,19 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
                     });
                     ui.end_row();
                     ui.label("JVM arguments");
-                    ui.add(egui::TextEdit::singleline(&mut cfg.jvm_args).desired_width(420.0));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut cfg.jvm_args)
+                            .hint_text("for example -XX:+UseG1GC")
+                            .desired_width(420.0),
+                    );
                     ui.end_row();
                 });
+            let (min, max) = (
+                cfg.min_memory_mb.unwrap_or(global.0),
+                cfg.max_memory_mb.unwrap_or(global.1),
+            );
+            theme::notice(ui, &validate::memory(min, max, total_ram));
+            theme::error_notice(ui, &validate::jvm_args(&cfg.jvm_args).map(|_| ()));
         });
         ui.add_space(8.0);
         ui.label(RichText::new("Game window").strong());
@@ -1318,6 +1355,7 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
                         .desired_width(260.0),
                 );
             });
+            theme::error_notice(ui, &validate::server_address(&cfg.join_server));
         });
         ui.add_space(8.0);
         ui.label(RichText::new("Instance").strong());
@@ -1334,7 +1372,7 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
                 if ui.button("Open Folder").clicked() {
                     action = Some(Action::Folder);
                 }
-                if cfg!(windows) && ui.button("Create Shortcut").clicked() {
+                if ui.button("Create Shortcut...").clicked() {
                     action = Some(Action::Shortcut);
                 }
                 if ui
@@ -1349,8 +1387,22 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
     if let Some(a) = action {
         app.run_action(&inst.id, a);
     }
+    if let Some(path) = browse_java {
+        app.check_java(&inst.id, path);
+    }
     // Settings apply as they are changed, like Prism.
     if serde_json::to_string(&cfg).ok() != serde_json::to_string(&inst.cfg).ok() {
         app.update_instance(&inst.id, |c| *c = cfg);
     }
+}
+
+/// File picker for a Java executable.
+pub fn pick_java_file() -> Option<PathBuf> {
+    let dialog = rfd::FileDialog::new().set_title("Select java.exe or javaw.exe");
+    let dialog = if cfg!(windows) {
+        dialog.add_filter("Java", &["exe"])
+    } else {
+        dialog
+    };
+    dialog.pick_file()
 }

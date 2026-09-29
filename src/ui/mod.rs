@@ -31,7 +31,7 @@ pub use settings::SettingsPage;
 type Res<T> = Result<T, String>;
 
 fn err_str(e: anyhow::Error) -> String {
-    format!("{e:#}")
+    crate::net::describe(&e)
 }
 
 pub enum Msg {
@@ -41,6 +41,11 @@ pub enum Msg {
         result: Res<Vec<LoaderInfo>>,
     },
     JavaScan(Vec<JavaInstall>),
+    JavaChecked {
+        inst: String,
+        path: std::path::PathBuf,
+        result: Option<JavaInstall>,
+    },
     JavaInstalled(Res<()>),
     DeviceCode(Res<DeviceCode>),
     Login(Res<Account>),
@@ -72,7 +77,7 @@ pub enum Msg {
     },
     Exited {
         run: u64,
-        result: Res<i32>,
+        result: Res<launch::Exit>,
     },
 }
 
@@ -88,6 +93,8 @@ pub struct Session {
     pub running: bool,
     /// Stopped with Kill, so exiting isn't treated as a crash.
     pub killed: bool,
+    /// Why the launch failed or the game crashed, shown above the log.
+    pub error: Option<String>,
 }
 
 pub enum LoginState {
@@ -128,6 +135,8 @@ pub struct App {
 
     pub javas: Vec<JavaInstall>,
     pub java_scanning: bool,
+    /// Physical RAM in MiB, for memory checks.
+    pub total_ram: Option<u64>,
     pub java_installing: bool,
 
     pub sessions: Vec<Session>,
@@ -158,14 +167,18 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: tokio::runtime::Handle) -> Self {
         theme::apply(&cc.egui_ctx);
         let (tx, rx) = channel();
-        let instances = Instance::load_all();
+        let (instances, mut warnings) = Instance::load_all_checked();
+        let (cfg, cfg_warning) = Config::load_checked();
+        let (accounts, accounts_warning) = AccountStore::load_checked();
+        warnings.extend(cfg_warning);
+        warnings.extend(accounts_warning);
         let mut app = Self {
             rt,
             tx,
             rx,
             ctx: cc.egui_ctx.clone(),
-            cfg: Config::load(),
-            accounts: AccountStore::load(),
+            cfg,
+            accounts,
             selected: instances.first().map(|i| i.id.clone()),
             instances,
             view: View::Instance,
@@ -176,6 +189,7 @@ impl App {
             fabric_pending: HashSet::new(),
             javas: Vec::new(),
             java_scanning: false,
+            total_ram: crate::validate::total_memory_mb(),
             java_installing: false,
             sessions: Vec::new(),
             next_run: 1,
@@ -195,6 +209,9 @@ impl App {
             installing: HashSet::new(),
             toasts: Vec::new(),
         };
+        for w in warnings {
+            app.toast(w, true);
+        }
         app.load_manifest();
         app
     }
@@ -241,6 +258,15 @@ impl App {
         self.spawn(async { Msg::JavaScan(crate::java::scan().await) });
     }
 
+    /// Tests a Java picked with Browse before saving it to the instance.
+    pub fn check_java(&mut self, inst: &str, path: std::path::PathBuf) {
+        let inst = inst.to_string();
+        self.spawn(async move {
+            let result = crate::java::probe(&path).await;
+            Msg::JavaChecked { inst, path, result }
+        });
+    }
+
     pub fn save_accounts(&mut self) {
         if let Err(e) = self.accounts.save() {
             self.toast(format!("Could not save accounts: {e:#}"), true);
@@ -254,7 +280,11 @@ impl App {
     }
 
     pub fn reload_instances(&mut self) {
-        self.instances = Instance::load_all();
+        let (instances, problems) = Instance::load_all_checked();
+        self.instances = instances;
+        for p in problems {
+            self.toast(p, true);
+        }
         if self
             .selected
             .as_ref()
@@ -352,6 +382,7 @@ impl App {
             pid: None,
             running: true,
             killed: false,
+            error: None,
         };
         let (progress, log) = (session.progress.clone(), session.log.clone());
         self.sessions.push(session);
@@ -388,7 +419,10 @@ impl App {
             }
             .await;
             if let Err(e) = &result {
-                log.push(format!("Launch failed: {e:#}"), launch::Level::Error);
+                log.push(
+                    format!("Launch failed: {}", crate::net::describe(e)),
+                    launch::Level::Error,
+                );
             }
             Msg::Exited {
                 run,
@@ -418,6 +452,19 @@ impl App {
                 }
                 self.fabric_loaders.insert(game, result);
             }
+            Msg::JavaChecked { inst, path, result } => match result {
+                Some(j) => {
+                    self.toast(format!("Using Java {} ({})", j.version, j.arch), false);
+                    if !self.javas.iter().any(|x| x.path == j.path) {
+                        self.javas.push(j);
+                    }
+                    self.update_instance(&inst, |c| c.java_path = Some(path));
+                }
+                None => self.toast(
+                    format!("{} is not a working Java. Pick java.exe or javaw.exe from a Java installation's bin folder.", path.display()),
+                    true,
+                ),
+            },
             Msg::JavaScan(list) => {
                 self.java_scanning = false;
                 self.javas = list;
@@ -535,18 +582,25 @@ impl App {
                 s.running = false;
                 s.pid = None;
                 let (inst, account, killed) = (s.inst.clone(), s.account.clone(), s.killed);
+                let mut error = None;
                 let failed = !killed
                     && match result {
                         Err(e) => {
-                            self.toast(e, true);
+                            self.toast(e.clone(), true);
+                            error = Some(e);
                             true
                         }
-                        Ok(code) if code != 0 => {
-                            self.toast(format!("{account}: game exited with code {code}"), true);
+                        Ok(exit) if exit.code != 0 => {
+                            let reason = exit.diagnosis.unwrap_or_else(|| format!("game exited with code {}", exit.code));
+                            self.toast(format!("{account}: {reason}"), true);
+                            error = Some(reason);
                             true
                         }
                         Ok(_) => false,
                     };
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.run == run) {
+                    s.error = error;
+                }
                 // Like Prism, show the log when something went wrong.
                 if failed {
                     self.select(&inst);
@@ -624,6 +678,12 @@ impl App {
                 .entry(inst.cfg.group.clone().filter(|g| !g.is_empty()))
                 .or_default()
                 .push(i);
+        }
+        // Sorted here too, since renames don't reload the list.
+        for list in groups.values_mut() {
+            list.sort_by(|&a, &b| {
+                crate::util::natural_cmp(&self.instances[a].cfg.name, &self.instances[b].cfg.name)
+            });
         }
 
         let mut select = None;
@@ -823,11 +883,12 @@ impl App {
                 })
             }
             Action::Shortcut => {
-                let account = self.accounts.selected().map(|a| a.name.clone());
-                match dialogs::create_shortcut(&inst, account.as_deref()) {
-                    Ok(()) => self.toast("Shortcut created on the desktop", false),
-                    Err(e) => self.toast(format!("{e:#}"), true),
-                }
+                self.dialog = Some(dialogs::Dialog::Shortcut {
+                    inst: id.to_string(),
+                    account: None,
+                    desktop: true,
+                    start_menu: cfg!(windows),
+                })
             }
         }
     }
@@ -912,7 +973,7 @@ fn instance_menu(ui: &mut egui::Ui, accounts: &AccountStore) -> Option<Action> {
             picked = Some(action);
         }
     }
-    if cfg!(windows) && ui.button("🔗  Create Shortcut").clicked() {
+    if ui.button("🔗  Create Shortcut...").clicked() {
         picked = Some(Action::Shortcut);
     }
     ui.separator();

@@ -1,11 +1,12 @@
 //! Launcher settings window with Launcher, Java and Accounts pages.
 
-use eframe::egui::{self, Color32, RichText};
+use anyhow::Context as _;
+use eframe::egui::{self, RichText};
 
 use super::dialogs::table_row;
 use super::{App, LoginState, Msg, View, err_str, theme};
 use crate::accounts::{self, Account};
-use crate::{java, net, paths, util};
+use crate::{java, net, paths, util, validate};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SettingsPage {
@@ -157,10 +158,24 @@ fn java_page(app: &mut App, ui: &mut egui::Ui) {
                 ui.end_row();
                 ui.label("JVM arguments");
                 changed |= ui
-                    .add(egui::TextEdit::singleline(&mut app.cfg.jvm_args).desired_width(420.0))
+                    .add(
+                        egui::TextEdit::singleline(&mut app.cfg.jvm_args)
+                            .hint_text("for example -XX:+UseG1GC")
+                            .desired_width(420.0),
+                    )
                     .changed();
                 ui.end_row();
             });
+        theme::notice(
+            ui,
+            &validate::memory(app.cfg.min_memory_mb, app.cfg.max_memory_mb, app.total_ram),
+        );
+        theme::error_notice(ui, &validate::jvm_args(&app.cfg.jvm_args).map(|_| ()));
+        if let Some(total) = app.total_ram {
+            ui.label(
+                RichText::new(format!("This PC has {total} MiB of RAM.")).color(theme::DIM_TEXT),
+            );
+        }
     });
     if changed {
         app.save_config();
@@ -249,6 +264,7 @@ fn java_page(app: &mut App, ui: &mut egui::Ui) {
             Msg::JavaInstalled(
                 java::ensure_runtime(component, &progress, false)
                     .await
+                    .with_context(|| format!("Couldn't download Java ({component})"))
                     .map(|_| ())
                     .map_err(err_str),
             )
@@ -268,11 +284,13 @@ fn accounts_page(app: &mut App, ui: &mut egui::Ui) {
             }
             ui.add_space(4.0);
             ui.add(egui::TextEdit::singleline(&mut app.offline_name).hint_text("Offline username"));
-            if side_button(
-                ui,
-                "Add Offline",
-                accounts::valid_offline_name(&app.offline_name),
-            ) {
+            let offline_ok = accounts::valid_offline_name(app.offline_name.trim());
+            if !app.offline_name.is_empty() && !offline_ok {
+                ui.label(
+                    RichText::new("3-16 characters: letters, digits and _").color(theme::ERROR),
+                );
+            }
+            if side_button(ui, "Add Offline", offline_ok) {
                 action = Some("offline");
             }
             ui.add_space(8.0);
@@ -342,16 +360,16 @@ fn accounts_page(app: &mut App, ui: &mut egui::Ui) {
             RichText::new("Needed for Microsoft login. It must be an Azure app approved for the Minecraft API. Offline accounts work without it.")
                 .color(theme::DIM_TEXT),
         );
-        if app.cfg.msa_client_id.trim().is_empty() && action == Some("ms") {
-            ui.label(RichText::new("Enter a client ID first.").color(Color32::LIGHT_RED));
+        if !app.cfg.msa_client_id.trim().is_empty() {
+            theme::error_notice(ui, &validate::client_id(&app.cfg.msa_client_id));
         }
     });
 
     match action {
         Some("ms") => {
-            if app.cfg.msa_client_id.trim().is_empty() {
+            if let Err(e) = validate::client_id(&app.cfg.msa_client_id) {
                 app.toast(
-                    "Enter a Microsoft client ID first (below the account list).",
+                    format!("Enter a valid Microsoft client ID below the account list first. {e}"),
                     true,
                 );
             } else {

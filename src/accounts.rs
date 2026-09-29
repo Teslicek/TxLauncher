@@ -78,7 +78,11 @@ pub struct AccountStore {
 
 impl AccountStore {
     pub fn load() -> Self {
-        util::read_json(&paths::accounts_file()).unwrap_or_default()
+        Self::load_checked().0
+    }
+    /// Like `load`, plus a warning when the file was damaged.
+    pub fn load_checked() -> (Self, Option<String>) {
+        util::load_or_default(&paths::accounts_file())
     }
     pub fn save(&self) -> Result<()> {
         util::write_json(&paths::accounts_file(), self)
@@ -140,17 +144,28 @@ pub async fn start_device_login(client_id: &str) -> Result<DeviceCode> {
     }
     let resp = net::client()
         .post(MS_DEVICE_URL)
-        .form(&[("client_id", client_id), ("scope", SCOPE)])
+        .form(&[("client_id", client_id.trim()), ("scope", SCOPE)])
         .send()
         .await?;
     let status = resp.status();
     let body = resp.text().await?;
     if !status.is_success() {
         let err: Option<MsError> = serde_json::from_str(&body).ok();
-        bail!(
-            "Microsoft rejected the device code request: {}",
-            err.map(|e| e.error_description).unwrap_or(body)
-        );
+        let desc = err.map(|e| e.error_description).unwrap_or(body);
+        if desc.contains("AADSTS700016") {
+            bail!(
+                "Microsoft doesn't know the client ID {}. Check it in Settings > Accounts.",
+                client_id.trim()
+            );
+        }
+        if desc.contains("AADSTS70002") || desc.contains("AADSTS7000218") {
+            bail!(
+                "This Azure app doesn't allow device login. Enable \"Allow public client flows\" in its Authentication settings."
+            );
+        }
+        // Microsoft appends trace/correlation IDs; the first sentence is the useful part.
+        let short = desc.split(" Trace ID").next().unwrap_or(&desc).trim();
+        bail!("Microsoft rejected the login request: {short}");
     }
     Ok(serde_json::from_str(&body)?)
 }
@@ -168,7 +183,7 @@ pub async fn finish_device_login(client_id: &str, code: &DeviceCode) -> Result<A
             .post(MS_TOKEN_URL)
             .form(&[
                 ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                ("client_id", client_id),
+                ("client_id", client_id.trim()),
                 ("device_code", code.device_code.as_str()),
             ])
             .send()
@@ -198,7 +213,7 @@ pub async fn refresh(client_id: &str, account: &Account) -> Result<Account> {
         .post(MS_TOKEN_URL)
         .form(&[
             ("grant_type", "refresh_token"),
-            ("client_id", client_id),
+            ("client_id", client_id.trim()),
             ("refresh_token", refresh_token.as_str()),
             ("scope", SCOPE),
         ])

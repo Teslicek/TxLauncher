@@ -5,7 +5,7 @@ use eframe::egui::{self, Color32, RichText};
 use super::{App, icons, theme};
 use crate::fabric::LoaderInfo;
 use crate::instance::{Instance, InstanceConfig, Loader};
-use crate::{paths, util};
+use crate::{paths, shortcut, util, validate};
 
 pub struct NewInstance {
     pub name: String,
@@ -22,11 +22,31 @@ pub struct NewInstance {
 
 pub enum Dialog {
     NewInstance(Box<NewInstance>),
-    Group { inst: String, group: String },
-    Rename { inst: String, name: String },
-    Copy { inst: String, name: String },
-    Delete { inst: String },
-    Icon { inst: String },
+    Group {
+        inst: String,
+        group: String,
+    },
+    Rename {
+        inst: String,
+        name: String,
+    },
+    Copy {
+        inst: String,
+        name: String,
+    },
+    Delete {
+        inst: String,
+    },
+    Icon {
+        inst: String,
+    },
+    Shortcut {
+        inst: String,
+        /// Account uuid; None uses whichever account is the default at launch time.
+        account: Option<String>,
+        desktop: bool,
+        start_menu: bool,
+    },
 }
 
 impl Dialog {
@@ -160,8 +180,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
                 r.request_focus();
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let (ok, cancel) = ok_cancel(ui, "OK", !name.trim().is_empty());
-                if (ok || enter) && !name.trim().is_empty() {
+                let valid = validate::instance_name(name);
+                theme::error_notice(ui, &valid);
+                let (ok, cancel) = ok_cancel(ui, "OK", valid.is_ok());
+                if (ok || enter) && valid.is_ok() {
                     let n = name.trim().to_string();
                     app.update_instance(inst, |c| c.name = n);
                     done = true;
@@ -174,18 +196,19 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             let mut done = false;
             let closed = modal("copy", "Copy instance", ctx, 340.0, |ui| {
                 ui.label("Name of the copy:");
-                ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.label(
                     RichText::new("Worlds, mods, configs and settings are copied.")
                         .color(theme::DIM_TEXT),
                 );
-                let (ok, cancel) = ok_cancel(ui, "Copy", !name.trim().is_empty());
-                if ok {
+                let valid = validate::instance_name(name);
+                theme::error_notice(ui, &valid);
+                let (ok, cancel) = ok_cancel(ui, "Copy", valid.is_ok());
+                if (ok || enter) && valid.is_ok() {
                     if let Some(src) = app.instance(inst).cloned() {
-                        match src.duplicate() {
-                            Ok(mut copy) => {
-                                copy.cfg.name = name.trim().to_string();
-                                let _ = copy.save();
+                        match src.duplicate(name) {
+                            Ok(copy) => {
                                 app.reload_instances();
                                 app.selected = Some(copy.id);
                             }
@@ -204,11 +227,17 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 .instance(inst)
                 .map(|i| i.cfg.name.clone())
                 .unwrap_or_default();
+            let running = app.running_count(inst) > 0;
             let closed = modal("delete", "Delete instance", ctx, 360.0, |ui| {
                 ui.label(format!(
                     "Delete \"{name}\"? Its worlds, mods and settings are removed permanently."
                 ));
-                let (ok, cancel) = ok_cancel(ui, "Delete", true);
+                if running {
+                    ui.label(
+                        RichText::new("Close or kill the running game first.").color(theme::ERROR),
+                    );
+                }
+                let (ok, cancel) = ok_cancel(ui, "Delete", !running);
                 if ok {
                     if let Some(i) = app.instance(inst).cloned() {
                         match i.delete() {
@@ -226,6 +255,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             });
             !(done || closed)
         }
+        Dialog::Shortcut {
+            inst,
+            account,
+            desktop,
+            start_menu,
+        } => shortcut_dialog(app, ctx, inst, account, desktop, start_menu),
         Dialog::Icon { inst } => {
             let current = app
                 .instance(inst)
@@ -276,7 +311,15 @@ fn add_custom_icon(app: &mut App) -> Option<String> {
         .add_filter("PNG image", &["png"])
         .pick_file()?;
     let name = file.file_name()?.to_string_lossy().to_string();
-    std::fs::create_dir_all(paths::icons()).ok()?;
+    // Reject files that aren't readable images before copying them in.
+    if let Err(e) = image::open(&file) {
+        app.toast(format!("{name} can't be used as an icon: {e}"), true);
+        return None;
+    }
+    if let Err(e) = std::fs::create_dir_all(paths::icons()) {
+        app.toast(format!("Can't create the icons folder: {e}"), true);
+        return None;
+    }
     if let Err(e) = std::fs::copy(&file, paths::icons().join(&name)) {
         app.toast(format!("{e}"), true);
         return None;
@@ -321,11 +364,12 @@ fn change_group(app: &mut App, ctx: &egui::Context, inst: &str, group: &mut Stri
     let mut done = false;
     let closed = modal("group", "Change group", ctx, 320.0, |ui| {
         ui.label("Enter a new group name, pick an existing one, or leave empty for no group:");
-        ui.add(
+        let r = ui.add(
             egui::TextEdit::singleline(group)
                 .hint_text("No group")
                 .desired_width(f32::INFINITY),
         );
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if !existing.is_empty() {
             egui::Frame::new()
                 .fill(theme::BASE)
@@ -340,7 +384,7 @@ fn change_group(app: &mut App, ctx: &egui::Context, inst: &str, group: &mut Stri
                 });
         }
         let (ok, cancel) = ok_cancel(ui, "OK", true);
-        if ok {
+        if ok || enter {
             let g = group.trim().to_string();
             app.update_instance(inst, |c| c.group = (!g.is_empty()).then_some(g));
             done = true;
@@ -528,7 +572,19 @@ fn new_instance(app: &mut App, ctx: &egui::Context, ni: &mut NewInstance) -> boo
             }
         });
 
-        let ready = !ni.version.is_empty() && (!ni.fabric || !ni.loader_version.is_empty());
+        // An empty name falls back to the version, so only a non-empty one needs checking.
+        let name_ok = if ni.name.trim().is_empty() {
+            Ok(())
+        } else {
+            validate::instance_name(&ni.name)
+        };
+        theme::error_notice(ui, &name_ok);
+        if ni.version.is_empty() {
+            ui.label(RichText::new("Pick a Minecraft version.").color(theme::DIM_TEXT));
+        }
+        let ready = name_ok.is_ok()
+            && !ni.version.is_empty()
+            && (!ni.fabric || !ni.loader_version.is_empty());
         let (ok, cancel) = ok_cancel(ui, "OK", ready);
         create = ok;
         done = cancel;
@@ -579,41 +635,87 @@ fn new_instance(app: &mut App, ctx: &egui::Context, ni: &mut NewInstance) -> boo
     !(done || closed)
 }
 
-/// Desktop shortcut that runs `txlauncher.exe --launch <instance> --account <name>`,
-/// skipping the window entirely.
-pub fn create_shortcut(inst: &Instance, account: Option<&str>) -> anyhow::Result<()> {
-    let exe = std::env::current_exe()?;
-    let (link_name, arguments) = match account {
-        Some(a) => (
-            format!("{} ({a})", inst.cfg.name),
-            format!("--launch \"{}\" --account \"{a}\"", inst.id),
-        ),
-        None => (inst.cfg.name.clone(), format!("--launch \"{}\"", inst.id)),
+fn shortcut_dialog(
+    app: &mut App,
+    ctx: &egui::Context,
+    inst: &str,
+    account: &mut Option<String>,
+    desktop: &mut bool,
+    start_menu: &mut bool,
+) -> bool {
+    let Some(instance) = app.instance(inst).cloned() else {
+        return false;
     };
-    let esc = |s: &str| s.replace('\'', "''");
-    let script = format!(
-        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\\{}.lnk');$s.TargetPath='{}';$s.Arguments='{}';$s.WorkingDirectory='{}';$s.Save()",
-        esc(&util::sanitize_name(&link_name)),
-        esc(&exe.to_string_lossy()),
-        esc(&arguments),
-        esc(&exe
-            .parent()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default()),
-    );
-    let mut cmd = std::process::Command::new("powershell");
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let out = cmd.output()?;
-    if !out.status.success() {
-        anyhow::bail!(
-            "PowerShell failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    Ok(())
+    let mut done = false;
+    let closed = modal("shortcut", "Create shortcut", ctx, 400.0, |ui| {
+        ui.label(format!(
+            "A shortcut that starts \"{}\" without opening the launcher.",
+            instance.cfg.name
+        ));
+        ui.add_space(6.0);
+        egui::Grid::new("shortcut_grid")
+            .num_columns(2)
+            .spacing([10.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("Account:");
+                let current = account
+                    .as_ref()
+                    .and_then(|u| app.accounts.accounts.iter().find(|a| &a.uuid == u))
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| "Default account".into());
+                egui::ComboBox::from_id_salt("shortcut_account")
+                    .selected_text(current)
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(account, None, "Default account");
+                        for a in &app.accounts.accounts {
+                            ui.selectable_value(account, Some(a.uuid.clone()), &a.name);
+                        }
+                    });
+                ui.end_row();
+                ui.label("Create on:");
+                ui.vertical(|ui| {
+                    ui.checkbox(desktop, "Desktop");
+                    ui.checkbox(
+                        start_menu,
+                        if cfg!(windows) {
+                            "Start menu"
+                        } else {
+                            "Applications menu"
+                        },
+                    );
+                });
+                ui.end_row();
+            });
+        if cfg!(windows) {
+            ui.label(
+                RichText::new("To put it on the taskbar, right-click the shortcut in the Start menu and choose Pin to taskbar.")
+                    .color(theme::DIM_TEXT),
+            );
+        }
+        let (ok, cancel) = ok_cancel(ui, "Create", *desktop || *start_menu);
+        if ok {
+            let name = account
+                .as_ref()
+                .and_then(|u| app.accounts.accounts.iter().find(|a| &a.uuid == u))
+                .map(|a| a.name.clone());
+            let mut places = Vec::new();
+            if *desktop {
+                places.push(shortcut::Place::Desktop);
+            }
+            if *start_menu {
+                places.push(shortcut::Place::StartMenu);
+            }
+            match shortcut::create(&instance, name.as_deref(), &places) {
+                Ok(paths) => {
+                    let list: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+                    app.toast(format!("Shortcut created:\n{}", list.join("\n")), false);
+                }
+                Err(e) => app.toast(format!("Couldn't create the shortcut: {e:#}"), true),
+            }
+            done = true;
+        }
+        done |= cancel;
+    });
+    !(done || closed)
 }

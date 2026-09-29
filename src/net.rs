@@ -61,6 +61,49 @@ pub async fn get_json_cached<T: DeserializeOwned>(url: &str, cache: &Path) -> Re
     }
 }
 
+/// Error text for the user. Network failures are reworded ("can't reach host") instead of
+/// showing reqwest's internals; everything else is the normal context chain.
+pub fn describe(e: &anyhow::Error) -> String {
+    let Some(re) = e.chain().find_map(|c| c.downcast_ref::<reqwest::Error>()) else {
+        return format!("{e:#}");
+    };
+    let host = re
+        .url()
+        .and_then(|u| u.host_str())
+        .unwrap_or("the server")
+        .to_string();
+    // Context added above the reqwest error, e.g. "Couldn't load Minecraft 1.21.1 (Vanilla)".
+    let context: Vec<String> = e
+        .chain()
+        .take_while(|c| c.downcast_ref::<reqwest::Error>().is_none())
+        .map(|c| c.to_string())
+        .collect();
+    let reason = if re.is_connect() || re.is_timeout() || re.is_request() {
+        format!("can't reach {host}. Check your internet connection, firewall or proxy")
+    } else if let Some(status) = re.status() {
+        match status.as_u16() {
+            404 => format!("{host} doesn't have it (404 Not Found)"),
+            429 => format!("{host} is rate-limiting requests; try again in a minute"),
+            500..=599 => format!("{host} has a problem right now ({status}); try again later"),
+            _ => format!("{host} answered {status}"),
+        }
+    } else if re.is_decode() {
+        format!("{host} sent a reply that couldn't be read")
+    } else {
+        re.to_string()
+    };
+    let text = if context.is_empty() {
+        reason
+    } else {
+        format!("{}: {reason}", context.join(": "))
+    };
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
 /// Shared progress counter read by the UI.
 #[derive(Default)]
 pub struct Progress {

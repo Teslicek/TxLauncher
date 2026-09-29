@@ -34,3 +34,6 @@ strip = true
 # Dependencies are optimized even in debug builds so hashing and zip reads stay fast while developing.
 [profile.dev.package."*"]
 opt-level = 2
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }

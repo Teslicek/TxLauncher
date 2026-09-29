@@ -1,6 +1,6 @@
 //! Resolves a version, downloads what's missing, and starts the game.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{HashMap, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use crate::accounts::Account;
 use crate::config::Config;
 use crate::instance::{Instance, Loader};
 use crate::mojang::{self, Argument, AssetIndex, Features, StringOrVec, VersionJson};
-use crate::{fabric, java, net, paths, util};
+use crate::{fabric, java, net, paths, util, validate};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Level {
@@ -114,17 +114,58 @@ pub async fn prepare(
     // Each run gets its own natives folder so a second copy of the instance can start while the
     // first one still has its DLLs loaded.
     let run_tag = format!("{}-{}", account.name, chrono::Utc::now().timestamp_millis());
+
+    // Settings the user typed are checked before anything is downloaded.
+    let min = inst.cfg.min_memory_mb.unwrap_or(cfg.min_memory_mb);
+    let max = inst.cfg.max_memory_mb.unwrap_or(cfg.max_memory_mb);
+    if let Some(warning) =
+        validate::memory(min, max, validate::total_memory_mb()).map_err(anyhow::Error::msg)?
+    {
+        log.push(format!("Warning: {warning}"), Level::Warn);
+    }
+    let global_args =
+        validate::jvm_args(&cfg.jvm_args).map_err(|e| anyhow!("Global JVM arguments: {e}"))?;
+    let instance_args = validate::jvm_args(&inst.cfg.jvm_args)
+        .map_err(|e| anyhow!("Instance JVM arguments: {e}"))?;
+    validate::server_address(&inst.cfg.join_server).map_err(|e| anyhow!("Join server: {e}"))?;
+
     progress.stage("Resolving version");
-    let version = resolve_version(inst, verify).await?;
+    let version = resolve_version(inst, verify).await.with_context(|| {
+        format!(
+            "Couldn't load Minecraft {} ({})",
+            inst.cfg.game_version,
+            inst.cfg.loader.label()
+        )
+    })?;
+    let required_java = version.java_version.as_ref().map_or(8, |j| j.major_version);
     let jar_id = version.jar.clone().unwrap_or_else(|| version.id.clone());
 
     // Java first: the runtime download can run alongside nothing else, so do it before game files.
     let java = match &inst.cfg.java_path {
-        Some(p) if p.exists() => p.clone(),
-        Some(p) => anyhow::bail!(
-            "The Java set for this instance does not exist: {}",
-            p.display()
-        ),
+        Some(p) => {
+            if !p.exists() {
+                bail!(
+                    "The Java set for this instance doesn't exist: {}. Pick another one or set Java to Automatic.",
+                    p.display()
+                );
+            }
+            let info = java::probe(p).await.ok_or_else(|| {
+                anyhow!("{} doesn't run as Java. Pick a java/javaw executable or set Java to Automatic.", p.display())
+            })?;
+            if info.major < required_java {
+                bail!(
+                    "Minecraft {} needs Java {required_java} or newer, but the selected Java is {}. Set Java to Automatic or pick a newer one.",
+                    inst.cfg.game_version,
+                    info.version
+                );
+            }
+            if matches!(info.arch.as_str(), "x86" | "i386" | "i686") && max > 1400 {
+                bail!(
+                    "The selected Java is 32-bit and can't use more than about 1400 MiB. Lower the maximum memory or pick a 64-bit Java."
+                );
+            }
+            p.clone()
+        }
         None => {
             let component = version
                 .java_version
@@ -136,7 +177,9 @@ pub async fn prepare(
                     )
                     .to_string()
                 });
-            java::ensure_runtime(&component, progress, verify).await?
+            java::ensure_runtime(&component, progress, verify)
+                .await
+                .with_context(|| format!("Couldn't get Java {required_java} ({component})"))?
         }
     };
 
@@ -310,11 +353,9 @@ pub async fn prepare(
         }
     };
 
-    let min = inst.cfg.min_memory_mb.unwrap_or(cfg.min_memory_mb);
-    let max = inst.cfg.max_memory_mb.unwrap_or(cfg.max_memory_mb).max(min);
     let mut args = vec![format!("-Xms{min}M"), format!("-Xmx{max}M")];
-    args.extend(cfg.jvm_args.split_whitespace().map(String::from));
-    args.extend(inst.cfg.jvm_args.split_whitespace().map(String::from));
+    args.extend(global_args);
+    args.extend(instance_args);
     match &log_config {
         Some(a) => args.push(a.clone()),
         None => args.push("-Dlog4j2.formatMsgNoLookups=true".into()),
@@ -354,7 +395,8 @@ pub async fn prepare(
         if quick_play {
             game_args.extend(["--quickPlayMultiplayer".into(), server.to_string()]);
         } else {
-            let (host, port) = server.split_once(':').unwrap_or((server, "25565"));
+            let (host, port) = validate::split_server(server);
+            let port = if port.is_empty() { "25565" } else { port };
             game_args.extend([
                 "--server".into(),
                 host.to_string(),
@@ -492,7 +534,7 @@ pub async fn run(
     prepared: Prepared,
     log: Arc<LogBuffer>,
     on_start: impl FnOnce(u32),
-) -> Result<i32> {
+) -> Result<Exit> {
     log.launcher(format!(
         "Command: {} {}",
         prepared.java.display(),
@@ -513,12 +555,16 @@ pub async fn run(
 
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
+    // Last lines of output, used to explain an early exit.
+    let tail: Arc<Mutex<VecDeque<String>>> = Arc::default();
+    let (tail1, tail2) = (tail.clone(), tail.clone());
     let l1 = log.clone();
     let t1 = tokio::spawn(async move {
         let mut lines = BufReader::new(out).lines();
         let mut prev = Level::Info;
         while let Ok(Some(line)) = lines.next_line().await {
             prev = classify(&line, prev);
+            push_tail(&tail1, &line);
             l1.push(line, prev);
         }
     });
@@ -529,6 +575,7 @@ pub async fn run(
         while let Ok(Some(line)) = lines.next_line().await {
             let lvl = classify(&line, prev);
             prev = if lvl == Level::Info { Level::Warn } else { lvl };
+            push_tail(&tail2, &line);
             l2.push(line, prev);
         }
     });
@@ -536,11 +583,34 @@ pub async fn run(
     let _ = tokio::join!(t1, t2);
     let code = status.code().unwrap_or(-1);
     log.launcher(format!("Game exited with code {code}"));
-    Ok(code)
+    let diagnosis = if code != 0 {
+        let lines: Vec<String> = tail.lock().unwrap().iter().cloned().collect();
+        validate::diagnose(&lines)
+    } else {
+        None
+    };
+    if let Some(d) = &diagnosis {
+        log.push(d.clone(), Level::Error);
+    }
+    Ok(Exit { code, diagnosis })
+}
+
+pub struct Exit {
+    pub code: i32,
+    /// Plain-language reason when the output shows why the game stopped.
+    pub diagnosis: Option<String>,
+}
+
+fn push_tail(tail: &Mutex<VecDeque<String>>, line: &str) {
+    let mut t = tail.lock().unwrap();
+    if t.len() >= 400 {
+        t.pop_front();
+    }
+    t.push_back(line.to_string());
 }
 
 /// Starts the game with output going straight to `log_file`, for when the launcher exits right away.
-pub fn spawn_detached(prepared: Prepared, log_file: &Path) -> Result<()> {
+pub fn spawn_detached(prepared: Prepared, log_file: &Path) -> Result<std::process::Child> {
     let out = std::fs::File::create(log_file)?;
     let err = out.try_clone()?;
     let mut cmd = std::process::Command::new(&prepared.java);
@@ -555,8 +625,7 @@ pub fn spawn_detached(prepared: Prepared, log_file: &Path) -> Result<()> {
         cmd.creation_flags(0x0800_0000);
     }
     cmd.spawn()
-        .with_context(|| format!("starting {}", prepared.java.display()))?;
-    Ok(())
+        .with_context(|| format!("starting {}", prepared.java.display()))
 }
 
 pub fn kill(pid: u32) {

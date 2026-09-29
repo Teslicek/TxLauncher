@@ -94,19 +94,40 @@ impl Instance {
     }
 
     pub fn load_all() -> Vec<Instance> {
+        Self::load_all_checked().0
+    }
+
+    /// All instances, plus a message for each folder whose instance.json can't be read.
+    pub fn load_all_checked() -> (Vec<Instance>, Vec<String>) {
         let Ok(rd) = std::fs::read_dir(paths::instances()) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
+        let mut problems = Vec::new();
         let mut list: Vec<Instance> = rd
             .flatten()
+            .filter(|e| e.path().is_dir())
             .filter_map(|e| {
                 let id = e.file_name().to_string_lossy().to_string();
-                let cfg = util::read_json(&e.path().join("instance.json")).ok()?;
-                Some(Instance { id, cfg })
+                let file = e.path().join("instance.json");
+                if !file.exists() {
+                    return None;
+                }
+                match util::read_json::<InstanceConfig>(&file) {
+                    Ok(mut cfg) => {
+                        if cfg.name.trim().is_empty() {
+                            cfg.name = id.clone();
+                        }
+                        Some(Instance { id, cfg })
+                    }
+                    Err(e) => {
+                        problems.push(format!("Instance folder \"{id}\" was skipped: {e:#}"));
+                        None
+                    }
+                }
             })
             .collect();
-        list.sort_by_key(|i| i.cfg.name.to_lowercase());
-        list
+        list.sort_by(|a, b| util::natural_cmp(&a.cfg.name, &b.cfg.name));
+        (list, problems)
     }
 
     fn unique_id(name: &str) -> String {
@@ -133,15 +154,27 @@ impl Instance {
         Ok(inst)
     }
 
-    pub fn duplicate(&self) -> Result<Instance> {
+    /// Copies the instance (worlds, mods, configs) under a new name. A failed copy is removed
+    /// again so no half-copied instance is left behind.
+    pub fn duplicate(&self, name: &str) -> Result<Instance> {
         let mut cfg = self.cfg.clone();
-        cfg.name = format!("{} (copy)", cfg.name);
+        cfg.name = name.trim().to_string();
         let copy = Instance {
             id: Self::unique_id(&cfg.name),
             cfg,
         };
-        util::copy_dir(&self.game_dir(), &copy.game_dir())?;
-        copy.save()?;
+        let result = (|| {
+            if self.game_dir().exists() {
+                util::copy_dir(&self.game_dir(), &copy.game_dir())?;
+            } else {
+                std::fs::create_dir_all(copy.mods_dir())?;
+            }
+            copy.save()
+        })();
+        if let Err(e) = result {
+            let _ = std::fs::remove_dir_all(copy.dir());
+            return Err(e.context("Copying the instance failed (disk full or a file in use?)"));
+        }
         Ok(copy)
     }
 

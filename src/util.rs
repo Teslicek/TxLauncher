@@ -64,6 +64,37 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     serde_json::from_slice(&data).with_context(|| format!("parsing {}", path.display()))
 }
 
+/// Reads a settings file. A missing file gives the default. A damaged one is renamed to
+/// `<file>.broken-<time>` (so it isn't overwritten on the next save) and a warning is returned.
+pub fn load_or_default<T: DeserializeOwned + Default>(path: &Path) -> (T, Option<String>) {
+    if !path.exists() {
+        return (T::default(), None);
+    }
+    match read_json(path) {
+        Ok(v) => (v, None),
+        Err(e) => {
+            let backup = path.with_extension(format!(
+                "json.broken-{}",
+                chrono::Local::now().format("%Y%m%d-%H%M%S")
+            ));
+            let kept = std::fs::rename(path, &backup).is_ok();
+            let file = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let msg = if kept {
+                format!(
+                    "{file} was damaged ({e:#}). Defaults are used; the old file was kept as {}.",
+                    backup.display()
+                )
+            } else {
+                format!("{file} was damaged ({e:#}). Defaults are used.")
+            };
+            (T::default(), Some(msg))
+        }
+    }
+}
+
 /// Writes via a temp file + rename so a crash never leaves a half-written config.
 pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
@@ -110,9 +141,53 @@ pub fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Case-insensitive order that compares digit runs as numbers, so "T2" sorts before "T10".
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (a.peek().copied(), b.peek().copied()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, _) => return std::cmp::Ordering::Less,
+            (_, None) => return std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let mut na = String::new();
+                while let Some(c) = a.peek().copied().filter(char::is_ascii_digit) {
+                    na.push(c);
+                    a.next();
+                }
+                let mut nb = String::new();
+                while let Some(c) = b.peek().copied().filter(char::is_ascii_digit) {
+                    nb.push(c);
+                    b.next();
+                }
+                let (ta, tb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
+                let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(x), Some(y)) => {
+                let ord = x.to_lowercase().cmp(y.to_lowercase());
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+                a.next();
+                b.next();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn natural() {
+        let mut v = vec!["T10", "t2", "T1", "Alpha", "T1a"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, ["Alpha", "T1", "T1a", "t2", "T10"]);
+    }
 
     #[test]
     fn maven() {

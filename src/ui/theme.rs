@@ -63,3 +63,26 @@ pub fn apply(ctx: &egui::Context) {
         s.spacing.button_padding = egui::vec2(8.0, 4.0);
     });
 }
+
+pub const ERROR: Color32 = Color32::from_rgb(255, 120, 120);
+pub const WARNING: Color32 = Color32::from_rgb(230, 190, 80);
+
+/// Shows a validation result under a field: red for errors, yellow for warnings, nothing when fine.
+pub fn notice(ui: &mut egui::Ui, result: &Result<Option<String>, String>) {
+    match result {
+        Err(e) => {
+            ui.label(egui::RichText::new(format!("⚠ {e}")).color(ERROR));
+        }
+        Ok(Some(w)) => {
+            ui.label(egui::RichText::new(format!("⚠ {w}")).color(WARNING));
+        }
+        Ok(None) => {}
+    }
+}
+
+/// Same as `notice` for checks that have no warning level.
+pub fn error_notice(ui: &mut egui::Ui, result: &Result<(), String>) {
+    if let Err(e) = result {
+        ui.label(egui::RichText::new(format!("⚠ {e}")).color(ERROR));
+    }
+}

@@ -3,6 +3,7 @@
 mod accounts;
 mod config;
 mod fabric;
+mod icon_art;
 mod instance;
 mod java;
 mod launch;
@@ -11,8 +12,10 @@ mod mods;
 mod mojang;
 mod net;
 mod paths;
+mod shortcut;
 mod ui;
 mod util;
+mod validate;
 
 use anyhow::{Context, Result};
 
@@ -31,10 +34,11 @@ fn main() {
             .and_then(|i| args.get(i + 1))
             .cloned();
         if let Err(e) = runtime.block_on(launch_headless(&name, account.as_deref())) {
-            eprintln!("{e:#}");
+            let e = net::describe(&e);
+            eprintln!("{e}");
             rfd::MessageDialog::new()
                 .set_title(paths::APP_NAME)
-                .set_description(format!("Could not launch \"{name}\":\n\n{e:#}"))
+                .set_description(format!("Could not launch \"{name}\":\n\n{e}"))
                 .set_level(rfd::MessageLevel::Error)
                 .show();
             std::process::exit(1);
@@ -61,8 +65,9 @@ fn main() {
 
 /// `--launch <instance> [--account <name>]`: prepare and start the game without opening the window.
 async fn launch_headless(name: &str, account_name: Option<&str>) -> Result<()> {
-    let inst =
-        instance::Instance::find(name).with_context(|| format!("no instance named \"{name}\""))?;
+    let inst = instance::Instance::find(name).with_context(|| {
+        format!("No instance named \"{name}\". Check the name in the launcher.")
+    })?;
     let cfg = config::Config::load();
     let mut store = accounts::AccountStore::load();
     let mut account = match account_name {
@@ -71,11 +76,13 @@ async fn launch_headless(name: &str, account_name: Option<&str>) -> Result<()> {
             .iter()
             .find(|a| a.name.eq_ignore_ascii_case(n))
             .cloned()
-            .with_context(|| format!("no account named \"{n}\""))?,
+            .with_context(|| {
+                format!("No account named \"{n}\". Add it in the launcher's Accounts settings.")
+            })?,
         None => store
             .selected()
             .cloned()
-            .context("no account; add one in the launcher first")?,
+            .context("No account. Add one in the launcher's Accounts settings first.")?,
     };
     if account.needs_refresh() {
         account = accounts::refresh(&cfg.msa_client_id, &account).await?;
@@ -87,5 +94,35 @@ async fn launch_headless(name: &str, account_name: Option<&str>) -> Result<()> {
     let progress = net::Progress::default();
     let log = launch::LogBuffer::default();
     let prepared = launch::prepare(&inst, &account, &cfg, &progress, &log, false).await?;
-    launch::spawn_detached(prepared, &inst.launch_log(&account.name))
+    let log_path = inst.launch_log(&account.name);
+    let mut child = launch::spawn_detached(prepared, &log_path)?;
+    // Stay around briefly so an immediate failure (bad JVM argument, wrong Java) is reported
+    // instead of the shortcut silently doing nothing.
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        if let Some(status) = child.try_wait()? {
+            if status.success() {
+                return Ok(());
+            }
+            let text = std::fs::read_to_string(&log_path).unwrap_or_default();
+            let lines: Vec<String> = text.lines().map(String::from).collect();
+            let reason = validate::diagnose(&lines).unwrap_or_else(|| {
+                let last: Vec<&str> = text
+                    .lines()
+                    .rev()
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                format!(
+                    "The game exited with code {}.\n\n{}",
+                    status.code().unwrap_or(-1),
+                    last.join("\n")
+                )
+            });
+            anyhow::bail!(reason);
+        }
+    }
+    Ok(())
 }
