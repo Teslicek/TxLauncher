@@ -42,6 +42,11 @@ pub enum Dialog {
     Delete {
         inst: String,
     },
+    DeleteFiles {
+        inst: String,
+        kind: crate::packs::Kind,
+        entries: Vec<crate::packs::Entry>,
+    },
     Icon {
         inst: String,
     },
@@ -284,6 +289,47 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             }
                             Err(e) => app.toast(format!("{e:#}"), true),
                         }
+                    }
+                    done = true;
+                }
+                done |= cancel;
+            });
+            !(done || closed)
+        }
+        Dialog::DeleteFiles {
+            inst,
+            kind,
+            entries,
+        } => {
+            let mut done = false;
+            let what = kind.label().to_lowercase();
+            let closed = modal("delete_files", "Delete", ctx, 380.0, |ui| {
+                let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+                ui.label(format!(
+                    "Delete {}? This can't be undone.",
+                    match names.as_slice() {
+                        [one] => format!("\"{one}\""),
+                        many => format!("{} {what}", many.len()),
+                    }
+                ));
+                if names.len() > 1 {
+                    for n in names.iter().take(8) {
+                        ui.label(RichText::new(format!("  {n}")).color(theme::DIM_TEXT));
+                    }
+                }
+                let (ok, cancel) = ok_cancel(ui, "Delete", true);
+                if ok {
+                    for e in entries.iter() {
+                        if let Err(err) = crate::packs::delete(e) {
+                            app.toast(
+                                format!("{}: {err:#} (is the game still using it?)", e.name),
+                                true,
+                            );
+                        }
+                    }
+                    app.edit.selected_files.clear();
+                    if let Some(i) = app.instance(inst).cloned() {
+                        app.refresh_packs(&i, *kind);
                     }
                     done = true;
                 }

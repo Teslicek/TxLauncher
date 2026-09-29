@@ -4,6 +4,7 @@
 mod browse;
 mod dialogs;
 mod edit;
+mod files;
 mod icons;
 mod settings;
 mod theme;
@@ -75,6 +76,16 @@ pub enum Msg {
         names: Vec<(String, String)>,
     },
     Categories(Res<Vec<String>>),
+    PackList {
+        inst: String,
+        kind: crate::packs::Kind,
+        entries: Vec<crate::packs::Entry>,
+    },
+    FilesAdded {
+        inst: String,
+        added: Vec<(crate::packs::Kind, String)>,
+        errors: Vec<String>,
+    },
     Head {
         uuid: String,
         icon: Icon,
@@ -181,7 +192,10 @@ pub struct App {
     pub browse: browse::BrowseState,
     pub remote_icons: HashMap<String, browse::RemoteIcon>,
     /// Textures of mod jar icons, keyed by the icon's address; the Arc keeps that address taken.
-    pub mod_icons: HashMap<usize, (Arc<Icon>, egui::TextureHandle)>,
+    pub mod_icons: files::IconTextures,
+    /// Resource packs, shader packs and worlds per (instance, kind).
+    pub packs: HashMap<(String, crate::packs::Kind), Arc<Vec<crate::packs::Entry>>>,
+    pub packs_loading: HashSet<(String, crate::packs::Kind)>,
     /// Player heads by account uuid; None while loading.
     heads: HashMap<String, Option<egui::TextureHandle>>,
     pub skin_uploading: Option<String>,
@@ -232,6 +246,8 @@ impl App {
             browse: browse::BrowseState::default(),
             remote_icons: HashMap::new(),
             mod_icons: HashMap::new(),
+            packs: HashMap::new(),
+            packs_loading: HashSet::new(),
             heads: HashMap::new(),
             skin_uploading: None,
             toasts: Vec::new(),
@@ -704,6 +720,21 @@ impl App {
             Msg::Versions { project, result } => self.versions_arrived(project, result),
             Msg::DepNames { project, names } => self.dep_names_arrived(project, names),
             Msg::Categories(r) => self.browse.categories = Some(r),
+            Msg::PackList {
+                inst,
+                kind,
+                entries,
+            } => {
+                let key = (inst, kind);
+                self.packs_loading.remove(&key);
+                self.packs.insert(key, Arc::new(entries));
+                self.mod_icons.retain(|_, (icon, _)| Arc::strong_count(icon) > 1);
+            }
+            Msg::FilesAdded {
+                inst,
+                added,
+                errors,
+            } => self.files_added(inst, added, errors),
             Msg::Head { uuid, icon } => self.set_head(uuid, &icon),
             Msg::SkinUploaded { uuid, result } => {
                 self.skin_uploading = None;
@@ -1312,6 +1343,7 @@ impl App {
             View::Instance => edit::show(self, ui),
         });
         dialogs::show(self, &ctx);
+        self.handle_dropped_files(&ctx);
         self.toasts(&ctx);
     }
 }

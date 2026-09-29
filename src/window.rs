@@ -181,7 +181,10 @@ impl Runner {
             return;
         };
         self.next_paint = None;
-        let raw_input = gl.state.take_egui_input(&gl.window);
+        #[allow(unused_mut)]
+        let mut raw_input = gl.state.take_egui_input(&gl.window);
+        #[cfg(debug_assertions)]
+        test_drop(&mut raw_input);
         let output = self.ctx.run_ui(raw_input, |ui| {
             app.logic(ui.ctx());
             app.ui(ui);
@@ -318,6 +321,28 @@ impl ApplicationHandler<Repaint> for Runner {
             gl.painter.destroy();
         }
         let _ = &self.proxy;
+    }
+}
+
+/// Debug builds: simulate Explorer drag and drop for UI tests. `TXLAUNCHER_TEST_DROP` names a
+/// file; while `<file>.hover` exists the window shows files hovering, and when `<file>` appears
+/// its lines are dropped as paths (the file is then removed).
+#[cfg(debug_assertions)]
+fn test_drop(raw: &mut egui::RawInput) {
+    let Ok(trigger) = std::env::var("TXLAUNCHER_TEST_DROP") else {
+        return;
+    };
+    if std::path::Path::new(&format!("{trigger}.hover")).exists() {
+        raw.hovered_files.push(egui::HoveredFile::default());
+    }
+    if let Ok(list) = std::fs::read_to_string(&trigger) {
+        let _ = std::fs::remove_file(&trigger);
+        for line in list.lines().filter(|l| !l.is_empty()) {
+            raw.dropped_files.push(egui::DroppedFile {
+                path: Some(line.into()),
+                ..Default::default()
+            });
+        }
     }
 }
 

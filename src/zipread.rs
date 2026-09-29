@@ -22,18 +22,22 @@ impl Entry {
 
     /// The entry's path if it stays inside the folder it's extracted to.
     pub fn safe_path(&self) -> Option<PathBuf> {
-        let name = self.name.replace('\\', "/");
-        let path = Path::new(&name);
-        let mut out = PathBuf::new();
-        for c in path.components() {
-            match c {
-                Component::Normal(p) => out.push(p),
-                Component::CurDir => {}
-                _ => return None,
-            }
-        }
-        (!out.as_os_str().is_empty()).then_some(out)
+        safe_relative(&self.name)
     }
+}
+
+/// `name` as a relative path, or None if it would leave the folder (absolute, `..`, drive).
+pub fn safe_relative(name: &str) -> Option<PathBuf> {
+    let name = name.replace('\\', "/");
+    let mut out = PathBuf::new();
+    for c in Path::new(&name).components() {
+        match c {
+            Component::Normal(p) => out.push(p),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
 }
 
 pub struct Zip<R = BufReader<File>> {

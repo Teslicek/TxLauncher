@@ -11,12 +11,16 @@ use super::{Action, App, Msg, err_str, theme};
 use crate::fabric::LoaderInfo;
 use crate::instance::{Instance, Loader};
 use crate::launch::{self, Level};
+use crate::packs::Kind;
 use crate::{modrinth, util, validate};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EditPage {
     Version,
     Mods,
+    ResourcePacks,
+    ShaderPacks,
+    Worlds,
     Log,
     OtherLogs,
     Settings,
@@ -25,6 +29,9 @@ pub enum EditPage {
 const PAGES: &[(EditPage, &str)] = &[
     (EditPage::Version, "🗋  Version"),
     (EditPage::Mods, "🔧  Mods"),
+    (EditPage::ResourcePacks, "🖼  Resource Packs"),
+    (EditPage::ShaderPacks, "☀  Shader Packs"),
+    (EditPage::Worlds, "🌍  Worlds"),
     (EditPage::Log, "🖹  Minecraft Log"),
     (EditPage::OtherLogs, "🗐  Other Logs"),
     (EditPage::Settings, "⚙  Settings"),
@@ -43,6 +50,9 @@ pub struct EditState {
     pub log_run: Option<u64>,
     mod_filter: String,
     selected_mods: HashSet<PathBuf>,
+    /// Selection and filter on the Resource/Shader Packs and Worlds pages.
+    pub selected_files: HashSet<PathBuf>,
+    pub files_filter: String,
     log_filter: String,
     log_follow: bool,
     log_file: Option<LoadedLog>,
@@ -60,6 +70,8 @@ impl Default for EditState {
             log_run: None,
             mod_filter: String::new(),
             selected_mods: HashSet::new(),
+            selected_files: HashSet::new(),
+            files_filter: String::new(),
             log_filter: String::new(),
             log_follow: true,
             log_file: None,
@@ -83,6 +95,17 @@ impl EditState {
     }
 }
 
+/// The kind of files a page lists, if it lists files.
+pub fn page_kind(page: EditPage) -> Option<Kind> {
+    match page {
+        EditPage::Mods => Some(Kind::Mods),
+        EditPage::ResourcePacks => Some(Kind::ResourcePacks),
+        EditPage::ShaderPacks => Some(Kind::ShaderPacks),
+        EditPage::Worlds => Some(Kind::Worlds),
+        _ => None,
+    }
+}
+
 pub fn loaders_arrived(app: &mut App, game: &str, list: &[LoaderInfo]) {
     if let Some(d) = app.edit.version.as_mut()
         && d.game == game
@@ -97,13 +120,13 @@ pub fn loaders_arrived(app: &mut App, game: &str, list: &[LoaderInfo]) {
     }
 }
 
-fn page_title(ui: &mut egui::Ui, title: &str) {
+pub fn page_title(ui: &mut egui::Ui, title: &str) {
     ui.label(RichText::new(title).size(17.0).strong());
     ui.separator();
 }
 
 /// Full-width button for the right-hand button column used on several pages.
-fn side_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
+pub fn side_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
     ui.add_enabled(
         enabled,
         egui::Button::new(text).min_size(egui::vec2(ui.available_width(), 24.0)),
@@ -143,6 +166,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     continue;
                 }
                 if table_row(ui, app.edit.page == *page, &[label], &[150.0]).clicked() {
+                    if app.edit.page != *page {
+                        app.edit.selected_files.clear();
+                        app.edit.files_filter.clear();
+                        // Files may have changed outside the launcher since the last visit.
+                        if let Some(kind) = page_kind(*page) {
+                            app.refresh_kind(&inst, kind);
+                        }
+                    }
                     app.edit.page = *page;
                     // Re-list log files on each visit so new logs show up.
                     app.edit.log_files = None;
@@ -163,6 +194,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             EditPage::Log => log_page(app, ui, &inst),
             EditPage::OtherLogs => other_logs_page(app, ui, &inst),
             EditPage::Settings => settings_page(app, ui, &inst),
+            EditPage::ResourcePacks => super::files::page(app, ui, &inst, Kind::ResourcePacks),
+            EditPage::ShaderPacks => super::files::page(app, ui, &inst, Kind::ShaderPacks),
+            EditPage::Worlds => super::files::page(app, ui, &inst, Kind::Worlds),
         });
 }
 
@@ -216,6 +250,21 @@ fn header(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
                     }
                 }
             });
+            let mut open = None;
+            ui.menu_button(RichText::new("📂  Folders  ⏷").size(15.0), |ui| {
+                for (label, rel) in super::files::FOLDERS {
+                    if ui.button(*label).clicked() {
+                        open = Some(inst.game_dir().join(rel));
+                    }
+                }
+                ui.separator();
+                if ui.button("Instance folder").clicked() {
+                    open = Some(inst.dir());
+                }
+            });
+            if let Some(path) = open {
+                super::files::open_folder(app, path);
+            }
             let launch =
                 egui::Button::new(RichText::new("▶  Launch").size(15.0).color(Color32::BLACK))
                     .fill(theme::HIGHLIGHT);
@@ -698,18 +747,7 @@ fn mods_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
         Some("download") => super::browse::open(app, inst),
         Some("add") => {
             let files = crate::sysdialog::pick_files("Add mod files", Some(("Mod", &["jar"])));
-            if !files.is_empty() {
-                let dir = inst.mods_dir();
-                let _ = std::fs::create_dir_all(&dir);
-                for f in files {
-                    if let Some(name) = f.file_name()
-                        && let Err(e) = std::fs::copy(&f, dir.join(name))
-                    {
-                        app.toast(format!("{e:#}"), true);
-                    }
-                }
-                app.refresh_mods(inst);
-            }
+            app.add_files(inst, Some(Kind::Mods), files);
         }
         Some("remove") => {
             for m in &selected {

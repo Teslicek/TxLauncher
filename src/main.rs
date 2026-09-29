@@ -12,6 +12,7 @@ mod modrinth;
 mod mods;
 mod mojang;
 mod net;
+mod packs;
 mod paths;
 mod shortcut;
 mod skin;
