@@ -1,4 +1,6 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use crate::{paths, util};
 
@@ -15,8 +17,29 @@ pub struct Config {
     pub show_snapshots: bool,
     /// Instance groups folded shut in the main window.
     pub collapsed_groups: Vec<String>,
-    /// Open the instance's log window when the game starts.
+    /// Switch to the instance's log when it is launched, like Prism's console.
     pub show_log_on_launch: bool,
+    /// Instance selected last time, selected again on startup.
+    pub last_instance: Option<String>,
+    /// Column widths of each table (by its id), set by dragging the column borders; the
+    /// column that fills the rest isn't stored.
+    pub columns: BTreeMap<String, Vec<f32>>,
+    /// Prism Launcher's data folder, to share logins with it (see `prism`); None looks in
+    /// Prism's usual place.
+    pub prism_dir: Option<PathBuf>,
+    /// Where the window was when the launcher closed; None opens it at the default size.
+    pub window: Option<WindowPlacement>,
+}
+
+/// The window's normal (not maximized) position and size in screen pixels, and whether it was
+/// maximized.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct WindowPlacement {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
 }
 
 impl Default for Config {
@@ -29,7 +52,11 @@ impl Default for Config {
             close_on_launch: false,
             show_snapshots: false,
             collapsed_groups: Vec::new(),
-            show_log_on_launch: false,
+            show_log_on_launch: true,
+            last_instance: None,
+            columns: BTreeMap::new(),
+            prism_dir: None,
+            window: None,
         }
     }
 }
@@ -44,5 +71,10 @@ impl Config {
     }
     pub fn save(&self) -> anyhow::Result<()> {
         util::write_json(&paths::config_file(), self)
+    }
+    /// The saved window placement, read before the window opens. A missing or damaged file gives
+    /// None here; the app reports a damaged one when it loads the settings right after.
+    pub fn saved_window() -> Option<WindowPlacement> {
+        util::read_json::<Config>(&paths::config_file()).ok()?.window
     }
 }

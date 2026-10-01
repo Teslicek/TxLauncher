@@ -125,7 +125,7 @@ fn skin_url(uuid: &str) -> Result<Option<String>> {
     let Some(p) = profile.properties.iter().find(|p| p.name == "textures") else {
         return Ok(None);
     };
-    let json = base64_decode(&p.value).context("bad textures property")?;
+    let json = crate::util::base64_decode(&p.value).context("bad textures property")?;
     let t: Textures = serde_json::from_slice(&json)?;
     Ok(t.textures
         .skin
@@ -260,41 +260,9 @@ pub fn upload(token: &str, uuid: &str, png: Vec<u8>, slim: bool) -> Result<Icon>
     Ok(head_from_skin(&png).unwrap_or_else(default_head))
 }
 
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let mut buf = 0u32;
-    let mut bits = 0;
-    for c in s.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            b'=' | b'\n' | b'\r' => continue,
-            _ => return None,
-        };
-        buf = (buf << 6) | v as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-            buf &= (1 << bits) - 1;
-        }
-    }
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn base64() {
-        assert_eq!(base64_decode("aGVsbG8=").unwrap(), b"hello");
-        assert_eq!(base64_decode("eyJhIjoxfQ==").unwrap(), br#"{"a":1}"#);
-        assert!(base64_decode("a$b").is_none());
-    }
 
     struct Img(crate::icon_art::Rgba);
     impl Img {

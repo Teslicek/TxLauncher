@@ -14,8 +14,20 @@ pub struct LoaderEntry {
 #[derive(Deserialize, Clone, Debug)]
 pub struct LoaderInfo {
     pub version: String,
+    /// Fabric sets this on its newest release only (the recommended one), not to mark betas.
     #[serde(default)]
     pub stable: bool,
+}
+
+impl LoaderInfo {
+    /// The version as a loader list shows it.
+    pub fn label(&self) -> String {
+        if self.stable {
+            format!("{} (recommended)", self.version)
+        } else {
+            self.version.clone()
+        }
+    }
 }
 
 /// Loader versions for a game version, newest first. Empty if Fabric doesn't support it.

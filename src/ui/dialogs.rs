@@ -1,27 +1,13 @@
-//! Modal dialogs: new instance, change group, rename, copy, delete, icon picker, launch progress.
+//! Modal dialogs: change group, rename, copy, delete, icon picker, launch progress.
 
 use egui::{self, Color32, RichText};
 
 use super::{App, icons, theme};
-use crate::fabric::LoaderInfo;
-use crate::instance::{CopyParts, Instance, InstanceConfig, Loader};
+use crate::config::Config;
+use crate::instance::CopyParts;
 use crate::{paths, shortcut, util, validate};
 
-pub struct NewInstance {
-    pub name: String,
-    pub group: String,
-    pub icon: String,
-    pub version: String,
-    pub filter: String,
-    pub releases: bool,
-    pub snapshots: bool,
-    pub old: bool,
-    pub fabric: bool,
-    pub loader_version: String,
-}
-
 pub enum Dialog {
-    NewInstance(Box<NewInstance>),
     Group {
         inst: String,
         group: String,
@@ -49,6 +35,8 @@ pub enum Dialog {
     },
     Icon {
         inst: String,
+        /// Every icon on offer, listed when the picker opens rather than on every frame.
+        icons: Vec<String>,
     },
     Skin {
         account: String,
@@ -62,47 +50,11 @@ pub enum Dialog {
         inst: String,
         /// Account uuid; None uses whichever account is the default at launch time.
         account: Option<String>,
-        desktop: bool,
-        start_menu: bool,
     },
 }
 
-impl Dialog {
-    pub fn new_instance(app: &App) -> Dialog {
-        Dialog::NewInstance(Box::new(NewInstance {
-            name: String::new(),
-            group: String::new(),
-            icon: "grass".into(),
-            version: app
-                .manifest
-                .as_ref()
-                .map(|m| m.latest.release.clone())
-                .unwrap_or_default(),
-            filter: String::new(),
-            releases: true,
-            snapshots: app.cfg.show_snapshots,
-            old: false,
-            fabric: false,
-            loader_version: String::new(),
-        }))
-    }
-}
-
-pub fn loaders_arrived(app: &mut App, game: &str, list: &[LoaderInfo]) {
-    if let Some(Dialog::NewInstance(ni)) = app.dialog.as_mut()
-        && ni.version == game
-        && ni.loader_version.is_empty()
-    {
-        ni.loader_version = list
-            .iter()
-            .find(|l| l.stable)
-            .or(list.first())
-            .map(|l| l.version.clone())
-            .unwrap_or_default();
-    }
-}
-
-fn groups(app: &App) -> Vec<String> {
+/// Group names in use, sorted.
+pub fn groups(app: &App) -> Vec<String> {
     let mut g: Vec<String> = app
         .instances
         .iter()
@@ -121,7 +73,21 @@ pub fn table_row(
     cells: &[&str],
     widths: &[f32],
 ) -> egui::Response {
-    let height = 20.0;
+    selectable_row(ui, selected, cells, widths, 20.0)
+}
+
+/// An entry of a page list (Version, Mods, ... or the Settings pages), as tall as a button.
+pub fn page_row(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
+    selectable_row(ui, selected, &[label], &[], theme::BUTTON_HEIGHT)
+}
+
+fn selectable_row(
+    ui: &mut egui::Ui,
+    selected: bool,
+    cells: &[&str],
+    widths: &[f32],
+    height: f32,
+) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), height),
         egui::Sense::click(),
@@ -139,30 +105,142 @@ pub fn table_row(
     };
     let mut x = rect.left() + 6.0;
     for (i, text) in cells.iter().enumerate() {
-        painter.text(
+        let width = widths.get(i).copied().unwrap_or(150.0);
+        // Each cell stays in its column; the last one runs to the row's end.
+        let right = if i + 1 == cells.len() {
+            rect.right()
+        } else {
+            x + width - 6.0
+        };
+        let cell = egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(right, rect.bottom()));
+        painter.with_clip_rect(cell.intersect(rect)).text(
             egui::pos2(x, rect.center().y),
             egui::Align2::LEFT_CENTER,
             *text,
             egui::FontId::proportional(13.0),
             color,
         );
-        x += widths.get(i).copied().unwrap_or(150.0);
+        x += width;
     }
     resp
 }
 
+/// Narrowest a table column can be dragged.
+pub const MIN_COLUMN: f32 = 60.0;
+
+/// A table's column titles; returns where it was drawn.
+fn header_row(ui: &mut egui::Ui, cells: &[&str], widths: &[f32]) -> egui::Rect {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, theme::WINDOW);
+    let mut x = rect.left() + 6.0;
+    for (text, width) in cells.iter().zip(widths) {
+        painter.text(
+            egui::pos2(x, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            *text,
+            egui::FontId::proportional(13.0),
+            theme::TEXT,
+        );
+        x += width;
+    }
+    rect
+}
+
+/// Header of a table whose column borders can be dragged, like Prism's. Returns every column's
+/// width, and whether a border was dragged (the config then holds the new widths).
+///
+/// `fixed` are untitled leading columns that keep their width (a checkbox, an icon); `titles`
+/// the resizable ones, of which `fill` takes the width the others leave. The others' widths are
+/// kept in the config under `id`; `defaults` holds them until a border is first dragged.
+pub fn table_header(
+    ui: &mut egui::Ui,
+    cfg: &mut Config,
+    id: &str,
+    fixed: &[f32],
+    titles: &[&str],
+    fill: usize,
+    defaults: &[f32],
+) -> (Vec<f32>, bool) {
+    assert_eq!(defaults.len() + 1, titles.len(), "{id}: one default per column but the fill");
+    let stored = cfg.columns.get(id).filter(|w| w.len() == defaults.len());
+    let mut columns = stored.cloned().unwrap_or_else(|| defaults.to_vec());
+    let fixed_w: f32 = fixed.iter().sum();
+    let fill_w = (ui.available_width() - fixed_w - columns.iter().sum::<f32>()).max(MIN_COLUMN);
+    columns.insert(fill, fill_w);
+
+    let cells: Vec<&str> = fixed.iter().map(|_| "").chain(titles.iter().copied()).collect();
+    let all: Vec<f32> = fixed.iter().chain(&columns).copied().collect();
+    let header = header_row(ui, &cells, &all);
+    let mut changed = false;
+    let mut x = header.left() + fixed_w;
+    for border in 0..titles.len() - 1 {
+        x += columns[border];
+        let grip = egui::Rect::from_center_size(
+            egui::pos2(x, header.center().y),
+            egui::vec2(8.0, header.height()),
+        );
+        let resp = ui.interact(grip, ui.id().with((id, border)), egui::Sense::drag());
+        let active = resp.hovered() || resp.dragged();
+        let color = if active {
+            theme::HIGHLIGHT
+        } else {
+            Color32::from_gray(70)
+        };
+        ui.painter()
+            .vline(x, header.y_range().shrink(4.0), egui::Stroke::new(1.0, color));
+        if active {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        // The column left of the border grows and the one right of it shrinks; the fill column
+        // follows from the others. Neither side gets under MIN_COLUMN.
+        let (left, right) = (border, border + 1);
+        let (lo, hi) = (MIN_COLUMN - columns[left], columns[right] - MIN_COLUMN);
+        let dx = if lo <= hi {
+            resp.drag_delta().x.clamp(lo, hi)
+        } else {
+            0.0
+        };
+        if dx != 0.0 {
+            columns[left] += dx;
+            columns[right] -= dx;
+            changed = true;
+        }
+    }
+    if changed {
+        let mut kept = columns.clone();
+        kept.remove(fill);
+        cfg.columns.insert(id.to_string(), kept);
+    }
+    (fixed.iter().chain(&columns).copied().collect(), changed)
+}
+
+
+/// Double-click on this row. egui counts any two clicks within 0.3 s as a double-click, even on
+/// two different rows; this needs both clicks on the same one.
+pub fn double_clicked(ui: &egui::Ui, resp: &egui::Response) -> bool {
+    let last = egui::Id::new("last_clicked_row");
+    let double =
+        resp.double_clicked() && ui.data(|d| d.get_temp::<egui::Id>(last)) == Some(resp.id);
+    if resp.clicked() {
+        ui.data_mut(|d| d.insert_temp(last, resp.id));
+    }
+    double
+}
+
 /// OK / Cancel row, right-aligned like Qt dialogs. Returns (ok, cancel).
-fn ok_cancel(ui: &mut egui::Ui, ok_label: &str, ok_enabled: bool) -> (bool, bool) {
+pub fn ok_cancel(ui: &mut egui::Ui, ok_label: &str, ok_enabled: bool) -> (bool, bool) {
     let mut out = (false, false);
     ui.add_space(6.0);
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         out.1 = ui
-            .add(egui::Button::new("Cancel").min_size(egui::vec2(80.0, 24.0)))
+            .add(egui::Button::new("Cancel").min_size(egui::vec2(80.0, theme::BUTTON_HEIGHT)))
             .clicked();
         out.0 = ui
             .add_enabled(
                 ok_enabled,
-                egui::Button::new(ok_label).min_size(egui::vec2(80.0, 24.0)),
+                egui::Button::new(ok_label).min_size(egui::vec2(80.0, theme::BUTTON_HEIGHT)),
             )
             .clicked();
     });
@@ -190,12 +268,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         return;
     };
     let keep = match &mut dialog {
-        Dialog::NewInstance(ni) => new_instance(app, ctx, ni),
         Dialog::Group { inst, group } => change_group(app, ctx, inst, group),
         Dialog::Rename { inst, name } => {
             let mut done = false;
             let closed = modal("rename", "Rename instance", ctx, 320.0, |ui| {
-                let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                let r = ui.add(theme::text_field(name).desired_width(f32::INFINITY));
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 // After the check: requesting focus first would hide that Enter just took it away.
                 r.request_focus();
@@ -246,7 +323,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         Dialog::RenameGroup { old, new } => {
             let mut done = false;
             let closed = modal("rename_group", "Rename group", ctx, 320.0, |ui| {
-                let r = ui.add(egui::TextEdit::singleline(new).desired_width(f32::INFINITY));
+                let r = ui.add(theme::text_field(new).desired_width(f32::INFINITY));
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 // After the check: requesting focus first would hide that Enter just took it away.
                 r.request_focus();
@@ -266,12 +343,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             let mut done = false;
             let closed = modal("copy", "Copy instance", ctx, 360.0, |ui| {
                 ui.label("Name of the copy:");
-                let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                let r = ui.add(theme::text_field(name).desired_width(f32::INFINITY));
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.add_space(4.0);
                 ui.label("Copy:");
                 for (label, on) in parts.fields() {
-                    ui.checkbox(on, label);
+                    theme::checkbox(ui, on, label);
                 }
                 ui.label(
                     RichText::new("The instance's settings are always copied.")
@@ -371,18 +448,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             });
             !(done || closed)
         }
-        Dialog::Shortcut {
-            inst,
-            account,
-            desktop,
-            start_menu,
-        } => shortcut_dialog(app, ctx, inst, account, desktop, start_menu),
-        Dialog::Icon { inst } => {
+        Dialog::Shortcut { inst, account } => shortcut_dialog(app, ctx, inst, account),
+        Dialog::Icon { inst, icons } => {
             let current = app
                 .instance(inst)
                 .map(|i| i.cfg.icon.clone())
                 .unwrap_or_default();
-            match icon_picker(app, ctx, &current) {
+            match icon_picker(app, ctx, &current, icons) {
                 IconPick::Picked(icon) => {
                     app.update_instance(inst, |c| c.icon = icon);
                     false
@@ -403,19 +475,24 @@ enum IconPick {
     Picked(String),
 }
 
-fn icon_grid(app: &mut App, ui: &mut egui::Ui, current: &str) -> Option<String> {
-    let mut picked = None;
+/// The built-in icons followed by the ones the user added.
+pub fn icon_keys() -> Vec<String> {
     let mut keys: Vec<String> = icons::BUILTIN.iter().map(|s| s.to_string()).collect();
     keys.extend(icons::custom_icons());
+    keys
+}
+
+fn icon_grid(app: &mut App, ui: &mut egui::Ui, current: &str, keys: &[String]) -> Option<String> {
+    let mut picked = None;
     ui.horizontal_wrapped(|ui| {
         for key in keys {
-            let tex = app.icons.get(ui.ctx(), &key);
+            let tex = app.icons.get(ui.ctx(), key);
             let img = egui::Image::new((tex, egui::vec2(48.0, 48.0)));
             let resp = ui
                 .add(egui::Button::image(img).selected(key == current))
                 .on_hover_text(key.trim_start_matches("file:"));
             if resp.clicked() {
-                picked = Some(key);
+                picked = Some(key.clone());
             }
         }
     });
@@ -443,20 +520,20 @@ fn add_custom_icon(app: &mut App) -> Option<String> {
     Some(key)
 }
 
-fn icon_picker(app: &mut App, ctx: &egui::Context, current: &str) -> IconPick {
+fn icon_picker(app: &mut App, ctx: &egui::Context, current: &str, keys: &[String]) -> IconPick {
     let mut result = IconPick::Open;
     let closed = modal("icons", "Choose icon", ctx, 460.0, |ui| {
-        if let Some(k) = icon_grid(app, ui, current) {
+        if let Some(k) = icon_grid(app, ui, current, keys) {
             result = IconPick::Picked(k);
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if ui.button("Add Icon...").clicked()
+            if ui.button("Add icon...").clicked()
                 && let Some(k) = add_custom_icon(app)
             {
                 result = IconPick::Picked(k);
             }
-            if ui.button("View Folder").clicked() {
+            if ui.button("Open folder").clicked() {
                 util::open_path(&paths::icons());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -479,7 +556,7 @@ fn change_group(app: &mut App, ctx: &egui::Context, inst: &str, group: &mut Stri
     let closed = modal("group", "Change group", ctx, 320.0, |ui| {
         ui.label("Enter a new group name, pick an existing one, or leave empty for no group:");
         let r = ui.add(
-            egui::TextEdit::singleline(group)
+            theme::text_field(group)
                 .hint_text("No group")
                 .desired_width(f32::INFINITY),
         );
@@ -508,262 +585,20 @@ fn change_group(app: &mut App, ctx: &egui::Context, inst: &str, group: &mut Stri
     !(done || closed)
 }
 
-fn new_instance(app: &mut App, ctx: &egui::Context, ni: &mut NewInstance) -> bool {
-    let mut done = false;
-    let mut create = false;
-    let mut want_loaders = None;
-    let mut pick_icon = false;
-    let existing_groups = groups(app);
-
-    let closed = modal("new_instance", "New Instance", ctx, 680.0, |ui| {
-        // Header: icon on the left, name and group on the right (as in Prism).
-        ui.horizontal(|ui| {
-            let tex = app.icons.get(ui.ctx(), &ni.icon);
-            if ui
-                .add(egui::Button::image(egui::Image::new((
-                    tex,
-                    egui::vec2(56.0, 56.0),
-                ))))
-                .on_hover_text("Change icon")
-                .clicked()
-            {
-                pick_icon = true;
-            }
-            egui::Grid::new("ni_head")
-                .num_columns(2)
-                .spacing([8.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label("Name:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut ni.name)
-                            .hint_text(ni.version.as_str())
-                            .desired_width(480.0),
-                    );
-                    ui.end_row();
-                    ui.label("Group:");
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut ni.group)
-                                .hint_text("No group")
-                                .desired_width(380.0),
-                        );
-                        egui::ComboBox::from_id_salt("ni_groups")
-                            .selected_text("")
-                            .width(90.0)
-                            .show_ui(ui, |ui| {
-                                for g in &existing_groups {
-                                    if ui.selectable_label(&ni.group == g, g).clicked() {
-                                        ni.group = g.clone();
-                                    }
-                                }
-                            });
-                    });
-                    ui.end_row();
-                });
-        });
-        ui.add_space(6.0);
-
-        // Version table with filters on the right.
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(520.0);
-                egui::Frame::new()
-                    .fill(theme::BASE)
-                    .stroke(egui::Stroke::new(1.0, theme::BORDER))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        egui::Grid::new("ni_ver_head")
-                            .num_columns(3)
-                            .min_col_width(150.0)
-                            .show(ui, |ui| {
-                                ui.label(RichText::new("Version").strong());
-                                ui.label(RichText::new("Released").strong());
-                                ui.label(RichText::new("Type").strong());
-                                ui.end_row();
-                            });
-                        ui.separator();
-                        match (&app.manifest, &app.manifest_error) {
-                            (Some(m), _) => {
-                                egui::ScrollArea::vertical()
-                                    .min_scrolled_height(220.0)
-                                    .max_height(220.0)
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        let filter = ni.filter.trim();
-                                        for v in m.versions.iter().filter(|v| {
-                                            let kind_ok = match v.kind.as_str() {
-                                                "release" => ni.releases,
-                                                "snapshot" => ni.snapshots,
-                                                _ => ni.old,
-                                            };
-                                            kind_ok && v.id.contains(filter)
-                                        }) {
-                                            let selected = ni.version == v.id;
-                                            let date = v.release_time.get(..10).unwrap_or("");
-                                            let r = table_row(
-                                                ui,
-                                                selected,
-                                                &[&v.id, date, &v.kind],
-                                                &[150.0, 150.0, 150.0],
-                                            );
-                                            if r.clicked() {
-                                                ni.version = v.id.clone();
-                                                ni.loader_version.clear();
-                                            }
-                                        }
-                                    });
-                            }
-                            (None, Some(e)) => {
-                                ui.label(
-                                    RichText::new(format!("Could not load versions: {e}"))
-                                        .color(Color32::LIGHT_RED),
-                                );
-                            }
-                            (None, None) => {
-                                ui.spinner();
-                            }
-                        }
-                    });
-                ui.add(
-                    egui::TextEdit::singleline(&mut ni.filter)
-                        .hint_text("Search")
-                        .desired_width(f32::INFINITY),
-                );
-            });
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Filter").strong());
-                ui.checkbox(&mut ni.releases, "Releases");
-                ui.checkbox(&mut ni.snapshots, "Snapshots");
-                ui.checkbox(&mut ni.old, "Old versions");
-                ui.add_space(8.0);
-                if ui.button("Refresh").clicked() {
-                    app.load_manifest();
-                }
-            });
-        });
-
-        ui.add_space(8.0);
-        ui.label(RichText::new("Mod loader").strong());
-        ui.horizontal(|ui| {
-            ui.radio_value(&mut ni.fabric, false, "None");
-            ui.radio_value(&mut ni.fabric, true, "Fabric");
-            if ni.fabric && !ni.version.is_empty() {
-                ui.add_space(20.0);
-                match app.fabric_loaders.get(&ni.version) {
-                    Some(Ok(list)) if list.is_empty() => {
-                        ui.label(
-                            RichText::new(format!("Fabric does not support {}", ni.version))
-                                .color(Color32::LIGHT_RED),
-                        );
-                    }
-                    Some(Ok(list)) => {
-                        ui.label("Loader version:");
-                        egui::ComboBox::from_id_salt("ni_loader")
-                            .selected_text(&ni.loader_version)
-                            .show_ui(ui, |ui| {
-                                for l in list.iter().take(50) {
-                                    let label = if l.stable {
-                                        l.version.clone()
-                                    } else {
-                                        format!("{} (beta)", l.version)
-                                    };
-                                    ui.selectable_value(
-                                        &mut ni.loader_version,
-                                        l.version.clone(),
-                                        label,
-                                    );
-                                }
-                            });
-                    }
-                    Some(Err(e)) => {
-                        ui.label(RichText::new(e).color(Color32::LIGHT_RED));
-                    }
-                    None => {
-                        want_loaders = Some(ni.version.clone());
-                        ui.spinner();
-                    }
-                }
-            }
-        });
-
-        // An empty name falls back to the version, so only a non-empty one needs checking.
-        let name_ok = if ni.name.trim().is_empty() {
-            Ok(())
-        } else {
-            validate::instance_name(&ni.name)
-        };
-        theme::error_notice(ui, &name_ok);
-        if ni.version.is_empty() {
-            ui.label(RichText::new("Pick a Minecraft version.").color(theme::DIM_TEXT));
-        }
-        let ready = name_ok.is_ok()
-            && !ni.version.is_empty()
-            && (!ni.fabric || !ni.loader_version.is_empty());
-        let (ok, cancel) = ok_cancel(ui, "OK", ready);
-        create = ok;
-        done = cancel;
-    });
-
-    if pick_icon {
-        // Cycle through the built-in icons; the full picker is on the main window's icon button.
-        let pos = icons::BUILTIN
-            .iter()
-            .position(|k| *k == ni.icon)
-            .map_or(0, |p| (p + 1) % icons::BUILTIN.len());
-        ni.icon = icons::BUILTIN[pos].to_string();
-    }
-    if let Some(v) = want_loaders {
-        app.request_fabric_loaders(&v);
-    }
-    if create {
-        let name = if ni.name.trim().is_empty() {
-            ni.version.clone()
-        } else {
-            ni.name.trim().to_string()
-        };
-        let loader = if ni.fabric {
-            Loader::Fabric {
-                version: ni.loader_version.clone(),
-            }
-        } else {
-            Loader::Vanilla
-        };
-        let group = ni.group.trim();
-        let cfg = InstanceConfig {
-            name,
-            game_version: ni.version.clone(),
-            loader,
-            icon: ni.icon.clone(),
-            group: (!group.is_empty()).then(|| group.to_string()),
-            ..Default::default()
-        };
-        match Instance::create(cfg) {
-            Ok(inst) => {
-                app.reload_instances();
-                app.selected = Some(inst.id);
-            }
-            Err(e) => app.toast(format!("{e:#}"), true),
-        }
-        return false;
-    }
-    !(done || closed)
-}
-
 fn shortcut_dialog(
     app: &mut App,
     ctx: &egui::Context,
     inst: &str,
     account: &mut Option<String>,
-    desktop: &mut bool,
-    start_menu: &mut bool,
 ) -> bool {
     let Some(instance) = app.instance(inst).cloned() else {
         return false;
     };
+    let accounts = app.account_heads();
     let mut done = false;
     let closed = modal("shortcut", "Create shortcut", ctx, 400.0, |ui| {
         ui.label(format!(
-            "A shortcut that starts \"{}\" without opening the launcher.",
+            "A Desktop shortcut that starts \"{}\" without opening the launcher.",
             instance.cfg.name
         ));
         ui.add_space(6.0);
@@ -772,64 +607,165 @@ fn shortcut_dialog(
             .spacing([10.0, 8.0])
             .show(ui, |ui| {
                 ui.label("Account:");
-                let current = account
-                    .as_ref()
-                    .and_then(|u| app.accounts.accounts.iter().find(|a| &a.uuid == u))
-                    .map(|a| a.name.clone())
+                let current = accounts
+                    .iter()
+                    .find(|(a, _)| account.as_ref() == Some(&a.uuid))
+                    .map(|(a, _)| super::account_label(a))
                     .unwrap_or_else(|| "Default account".into());
                 egui::ComboBox::from_id_salt("shortcut_account")
                     .selected_text(current)
                     .width(220.0)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(account, None, "Default account");
-                        for a in &app.accounts.accounts {
-                            ui.selectable_value(account, Some(a.uuid.clone()), &a.name);
+                        theme::no_gaps(ui);
+                        if super::account_row(ui, Some(account.is_none()), super::RowIcon::Glyph("👤"), "Default account").clicked() {
+                            *account = None;
+                            ui.close();
+                        }
+                        for (a, head) in &accounts {
+                            let picked = account.as_ref() == Some(&a.uuid);
+                            if super::account_row(ui, Some(picked), super::RowIcon::Head(*head), &super::account_label(a)).clicked() {
+                                *account = Some(a.uuid.clone());
+                                ui.close();
+                            }
                         }
                     });
                 ui.end_row();
-                ui.label("Create on:");
-                ui.vertical(|ui| {
-                    ui.checkbox(desktop, "Desktop");
-                    ui.checkbox(
-                        start_menu,
-                        if cfg!(windows) {
-                            "Start menu"
-                        } else {
-                            "Applications menu"
-                        },
-                    );
-                });
-                ui.end_row();
             });
-        if cfg!(windows) {
-            ui.label(
-                RichText::new("To put it on the taskbar, right-click the shortcut in the Start menu and choose Pin to taskbar.")
-                    .color(theme::DIM_TEXT),
-            );
-        }
-        let (ok, cancel) = ok_cancel(ui, "Create", *desktop || *start_menu);
+        let (ok, cancel) = ok_cancel(ui, "Create", true);
         if ok {
             let name = account
                 .as_ref()
                 .and_then(|u| app.accounts.accounts.iter().find(|a| &a.uuid == u))
                 .map(|a| a.name.clone());
-            let mut places = Vec::new();
-            if *desktop {
-                places.push(shortcut::Place::Desktop);
-            }
-            if *start_menu {
-                places.push(shortcut::Place::StartMenu);
-            }
-            match shortcut::create(&instance, name.as_deref(), &places) {
-                Ok(paths) => {
-                    let list: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
-                    app.toast(format!("Shortcut created:\n{}", list.join("\n")), false);
-                }
-                Err(e) => app.toast(format!("Couldn't create the shortcut: {e:#}"), true),
-            }
+            // Drawing the icon and starting PowerShell take most of a second: not in the window's thread.
+            let instance = instance.clone();
+            app.spawn(move || {
+                super::Msg::ShortcutCreated(shortcut::create(&instance, name.as_deref()).map_err(super::err_str))
+            });
             done = true;
         }
         done |= cancel;
     });
     !(done || closed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Clicks the given rows (0 or 1) 0.1 s apart; returns whether each click was a
+    /// double-click on its row.
+    fn doubles(clicks: &[usize]) -> Vec<bool> {
+        let ctx = egui::Context::default();
+        let mut centers = [egui::Pos2::ZERO; 2];
+        let mut out = Vec::new();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, centers: &mut [egui::Pos2; 2]| {
+            time += 0.05;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(300.0, 200.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut hit = false;
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    for (i, center) in centers.iter_mut().enumerate() {
+                        let resp = table_row(ui, false, &[&format!("row {i}")], &[150.0]);
+                        *center = resp.rect.center();
+                        hit |= double_clicked(ui, &resp);
+                    }
+                });
+            });
+            hit
+        };
+        frame(Vec::new(), &mut centers);
+        for &row in clicks {
+            let pos = centers[row];
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(vec![egui::Event::PointerMoved(pos), button(true)], &mut centers);
+            out.push(frame(vec![button(false)], &mut centers));
+        }
+        out
+    }
+
+    #[test]
+    fn quick_clicks_on_two_rows_are_not_a_double_click() {
+        assert_eq!(doubles(&[0, 1]), [false, false]);
+        assert_eq!(doubles(&[1, 1]), [false, true]);
+    }
+
+    /// Drags border `border` of a table header by `dx` in an 800 px wide window and returns the
+    /// widths the config keeps for it (or None when nothing was stored).
+    fn drag_border(
+        fixed: &[f32],
+        titles: &[&str],
+        fill: usize,
+        defaults: &[f32],
+        border: usize,
+        dx: f32,
+    ) -> Option<Vec<f32>> {
+        let ctx = egui::Context::default();
+        let mut cfg = Config::default();
+        // One frame with `events`; returns where the border is (where the columns before it end).
+        let mut frame = |events: Vec<egui::Event>| {
+            let mut x = 0.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 200.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let (widths, _) =
+                            table_header(ui, &mut cfg, "t", fixed, titles, fill, defaults);
+                        x = widths[..fixed.len() + border + 1].iter().sum();
+                    });
+            });
+            x
+        };
+        let at = egui::pos2(frame(Vec::new()), 11.0);
+        frame(vec![egui::Event::PointerMoved(at)]);
+        frame(vec![egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        }]);
+        frame(vec![egui::Event::PointerMoved(at + egui::vec2(dx, 0.0))]);
+        cfg.columns.get("t").cloned()
+    }
+
+    #[test]
+    fn dragging_a_column_border_resizes_it() {
+        // Mods: Name fills the middle; Version and Authors are kept.
+        let mods = |border, dx| {
+            drag_border(&[28.0, 40.0], &["Name", "Version", "Authors"], 0, &[110.0, 140.0], border, dx)
+        };
+        // After Name: Version's left edge moves, so Version gets narrower.
+        assert_eq!(mods(0, 30.0), Some(vec![80.0, 140.0]));
+        // After Version: Version gets wider and Authors narrower by the same amount.
+        assert_eq!(mods(1, 30.0), Some(vec![140.0, 110.0]));
+        // Never narrower than MIN_COLUMN.
+        assert_eq!(mods(0, 200.0), Some(vec![MIN_COLUMN, 140.0]));
+
+        // Last column fills: dragging widens the first, up to leaving MIN_COLUMN for the last.
+        let two = |dx| drag_border(&[], &["Name", "Version"], 1, &[220.0], 0, dx);
+        assert_eq!(two(30.0), Some(vec![250.0]));
+        assert_eq!(two(5000.0), Some(vec![800.0 - MIN_COLUMN]));
+    }
 }

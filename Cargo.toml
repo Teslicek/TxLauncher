@@ -7,8 +7,6 @@ edition = "2024"
 anyhow = "1.0.104"
 # No default_fonts: text uses the system fonts, icons come from assets/fonts (src/fonts.rs).
 egui = { version = "0.33.3", default-features = false }
-egui_glow = { version = "0.33.3", default-features = false }
-glow = "0.16"
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
 # Modrinth serves project icons as PNG, WebP or GIF.
@@ -24,7 +22,7 @@ ab_glyph = "0.2"
 
 [profile.release]
 # Optimized for size. Measured against opt-level 3: SHA-1 and JSON within run-to-run noise
-# (cargo test --release hot_paths -- --ignored --nocapture), UI frames ~1.2 ms either way.
+# (cargo test --release hot_paths -- --ignored --nocapture).
 opt-level = "s"
 lto = "fat"
 codegen-units = 1
@@ -47,8 +45,8 @@ opt-level = 2
 
 [target.'cfg(windows)'.dependencies]
 egui-winit = { version = "0.33.3", default-features = false }
-glutin = { version = "0.32.3", default-features = false, features = ["wgl"] }
-glutin-winit = { version = "0.5.0", default-features = false, features = ["wgl"] }
+# Copies the CPU-drawn frame to the window (GDI); no OpenGL, so no graphics driver is loaded.
+softbuffer = { version = "0.4.8", default-features = false }
 windows-sys = { version = "0.61", features = [
     "Win32_Networking_WinHttp",
     "Win32_Security",
@@ -66,6 +64,5 @@ windows-sys = { version = "0.61", features = [
 # Linux is only used for development and tests.
 [target.'cfg(not(windows))'.dependencies]
 egui-winit = { version = "0.33.3", default-features = false, features = ["x11"] }
-glutin = { version = "0.32.3", default-features = false, features = ["egl", "glx", "x11"] }
-glutin-winit = { version = "0.5.0", default-features = false, features = ["egl", "glx", "x11"] }
+softbuffer = { version = "0.4.8", default-features = false, features = ["x11"] }
 ureq = { version = "3.4", default-features = false, features = ["gzip", "rustls"] }

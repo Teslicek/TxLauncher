@@ -1,11 +1,13 @@
 //! Single-window UI styled after Prism Launcher's Dark theme: toolbar on top, instances listed on
 //! the left, and the selected instance's pages (or the settings) filling the rest of the window.
 
+mod add;
 mod browse;
 mod dialogs;
 mod edit;
 mod files;
 mod icons;
+mod servers;
 mod settings;
 mod theme;
 
@@ -42,6 +44,11 @@ pub enum Msg {
         result: Res<Vec<LoaderInfo>>,
     },
     JavaScan(Vec<JavaInstall>),
+    /// A log file for the Other Logs page, read in the background.
+    LogFileRead {
+        path: std::path::PathBuf,
+        result: Res<Vec<(String, launch::Level)>>,
+    },
     JavaChecked {
         inst: String,
         path: std::path::PathBuf,
@@ -51,6 +58,10 @@ pub enum Msg {
     DeviceCode(Res<DeviceCode>),
     Login(Res<Account>),
     AccountRefreshed(Account),
+    /// A refreshed login was written into Prism Launcher's accounts (or Prism was open).
+    PrismShared(Res<()>),
+    /// `refresh_logins` finished; the accounts it couldn't refresh: (name, reason).
+    LoginsRefreshed(Vec<(String, String)>),
     Search {
         generation: u64,
         result: Res<SearchResponse>,
@@ -59,8 +70,10 @@ pub enum Msg {
         inst: String,
         mods: Vec<ModEntry>,
     },
-    ModsInstalled {
+    /// Mods or packs from the Download page installed; the file names.
+    Downloaded {
         inst: String,
+        kind: crate::packs::Kind,
         result: Res<Vec<String>>,
     },
     RemoteIcon {
@@ -75,7 +88,10 @@ pub enum Msg {
         project: String,
         names: Vec<(String, String)>,
     },
-    Categories(Res<Vec<String>>),
+    Categories {
+        kind: crate::packs::Kind,
+        result: Res<Vec<String>>,
+    },
     PackList {
         inst: String,
         kind: crate::packs::Kind,
@@ -94,6 +110,8 @@ pub enum Msg {
         uuid: String,
         result: Res<Icon>,
     },
+    /// A desktop shortcut was written (or not).
+    ShortcutCreated(Res<std::path::PathBuf>),
     Updates {
         inst: String,
         result: Res<Vec<(ModEntry, Version)>>,
@@ -138,6 +156,7 @@ pub enum LoginState {
 pub enum View {
     Instance,
     Settings(SettingsPage),
+    AddInstance,
 }
 
 pub struct Toast {
@@ -156,6 +175,8 @@ pub struct App {
     /// Shared so the UI can hold one while it edits the app (cloning is a refcount bump).
     pub instances: Vec<Arc<Instance>>,
     pub selected: Option<String>,
+    /// Set on startup so the list scrolls to the remembered instance once.
+    scroll_to_selected: bool,
     pub view: View,
     pub icons: icons::IconCache,
 
@@ -172,6 +193,13 @@ pub struct App {
     /// Physical RAM in MiB, for memory checks.
     pub total_ram: Option<u64>,
     pub java_installing: bool,
+    /// Instances (ids) and launcher settings changed but not written yet; see `save_changes`.
+    unsaved_instances: HashSet<String>,
+    config_unsaved: bool,
+    /// A `refresh_logins` job is running.
+    logins_refreshing: bool,
+    /// When `refresh_logins` runs next; hourly, like Prism.
+    next_login_check: std::time::Instant,
 
     pub sessions: Vec<Session>,
     /// True while a Minecraft Log page is on screen; new log lines only redraw then.
@@ -179,6 +207,8 @@ pub struct App {
     next_run: u64,
 
     pub edit: edit::EditState,
+    /// The Add Instance page's form while the page is open.
+    adding: Option<add::NewInstance>,
     pub dialog: Option<dialogs::Dialog>,
 
     pub login: LoginState,
@@ -212,13 +242,19 @@ impl App {
         let (accounts, accounts_warning) = AccountStore::load_checked();
         warnings.extend(cfg_warning);
         warnings.extend(accounts_warning);
+        let selected = cfg
+            .last_instance
+            .clone()
+            .filter(|id| instances.iter().any(|i| &i.id == id))
+            .or_else(|| instances.first().map(|i| i.id.clone()));
         let mut app = Self {
             tx,
             rx,
             ctx: ctx.clone(),
             cfg,
             accounts,
-            selected: instances.first().map(|i| i.id.clone()),
+            selected,
+            scroll_to_selected: true,
             instances: instances.into_iter().map(Arc::new).collect(),
             view: View::Instance,
             icons: icons::IconCache::default(),
@@ -232,10 +268,15 @@ impl App {
             java_scanned: false,
             total_ram: crate::validate::total_memory_mb(),
             java_installing: false,
+            unsaved_instances: HashSet::new(),
+            config_unsaved: false,
+            logins_refreshing: false,
+            next_login_check: std::time::Instant::now() + LOGIN_CHECK,
             sessions: Vec::new(),
             log_visible: Arc::default(),
             next_run: 1,
             edit: edit::EditState::default(),
+            adding: None,
             dialog: None,
             login: LoginState::Idle,
             offline_name: String::new(),
@@ -255,7 +296,78 @@ impl App {
         for w in warnings {
             app.toast(w, true);
         }
+        app.refresh_logins(None);
         app
+    }
+
+    /// Takes newer logins from a desktop shortcut's launch or from Prism Launcher, and saves
+    /// them for in-game account switchers (txmods), which read accounts.json.
+    fn take_newer_logins(&mut self) {
+        let prism = crate::prism::accounts_file(&self.cfg);
+        match self.accounts.take_newer_logins(prism.as_deref()) {
+            Ok(true) => self.save_accounts(),
+            Ok(false) => {}
+            Err(e) => self.toast(format!("Couldn't read the other launchers' logins: {e:#}"), true),
+        }
+    }
+
+    /// Refreshes every Microsoft login with less than 12 hours left, like Prism does at start and
+    /// then every hour, so no login lapses. Accounts Prism also has are left to Prism while it
+    /// runs; their refreshed logins are taken from it instead. `skip` is the account a launch is
+    /// refreshing itself.
+    fn refresh_logins(&mut self, skip: Option<&str>) {
+        if self.logins_refreshing {
+            return;
+        }
+        self.take_newer_logins();
+        let stale: Vec<Account> = self
+            .accounts
+            .accounts
+            .iter()
+            .filter(|a| a.should_refresh() && Some(a.uuid.as_str()) != skip)
+            .cloned()
+            .collect();
+        let prism = crate::prism::accounts_file(&self.cfg);
+        if stale.is_empty() && prism.is_none() {
+            return;
+        }
+        // One message instead of the same failure for every account.
+        if !stale.is_empty()
+            && let Err(e) = crate::validate::client_id(&self.cfg.msa_client_id)
+        {
+            self.toast(format!("Microsoft logins can't be refreshed: the client ID in Settings > Accounts is missing or wrong. {e}"), true);
+            return;
+        }
+        self.logins_refreshing = true;
+        let client_id = self.cfg.msa_client_id.clone();
+        let ours = self.accounts.accounts.clone();
+        let tx = self.tx.clone();
+        self.spawn(move || {
+            // While Prism is open it refreshes its accounts itself, and they're taken from it
+            // later. While it is closed, it gets the logins that are newer here.
+            let prism_owned = match &prism {
+                Some(path) => crate::prism::running().and_then(|open| match open {
+                    true => crate::prism::logins(path),
+                    false => crate::prism::write_logins(path, &ours).map(|_| Vec::new()),
+                }),
+                None => Ok(Vec::new()),
+            };
+            let prism_owned = match prism_owned {
+                Ok(list) => list,
+                Err(e) => return Msg::LoginsRefreshed(vec![("Prism Launcher".into(), format!("{e:#}"))]),
+            };
+            let mut failed = Vec::new();
+            // One after another: they share Microsoft's and Mojang's rate limits.
+            for a in stale.into_iter().filter(|a| !prism_owned.iter().any(|p| p.uuid == a.uuid)) {
+                match accounts::refresh(&client_id, &a) {
+                    Ok(fresh) => {
+                        let _ = tx.send(Msg::AccountRefreshed(fresh));
+                    }
+                    Err(e) => failed.push((a.name, crate::net::describe(&e))),
+                }
+            }
+            Msg::LoginsRefreshed(failed)
+        });
     }
 
     /// Runs `job` on its own thread and delivers its message to the UI thread. Jobs are network
@@ -283,7 +395,7 @@ impl App {
         });
     }
 
-    /// Fetches Mojang's version list. Only the New Instance dialog and Change Version need it,
+    /// Fetches Mojang's version list. Only the Add instance page and Change version need it,
     /// so it isn't loaded at startup.
     pub fn load_manifest(&mut self) {
         if self.manifest_pending {
@@ -335,8 +447,30 @@ impl App {
         }
     }
 
+    /// Saves the launcher settings (after a drag, see `save_changes`).
     pub fn save_config(&mut self) {
-        if let Err(e) = self.cfg.save() {
+        self.config_unsaved = true;
+        self.save_changes();
+    }
+
+    /// Writes changed instances and settings to disk. While a value is being dragged (memory
+    /// and the like) this waits until it's let go, instead of writing on every frame of the drag.
+    pub fn save_changes(&mut self) {
+        if self.ctx.dragged_id().is_none() {
+            self.write_changes();
+        }
+    }
+
+    /// Writes changed instances and settings to disk now.
+    pub fn write_changes(&mut self) {
+        for id in std::mem::take(&mut self.unsaved_instances) {
+            if let Some(Err(e)) = self.instance(&id).map(|i| i.save()) {
+                self.toast(format!("{e:#}"), true);
+            }
+        }
+        if std::mem::take(&mut self.config_unsaved)
+            && let Err(e) = self.cfg.save()
+        {
             self.toast(format!("Could not save settings: {e:#}"), true);
         }
     }
@@ -364,22 +498,21 @@ impl App {
     pub fn select(&mut self, id: &str) {
         if self.selected.as_deref() != Some(id) {
             self.edit.reset();
+            self.cfg.last_instance = Some(id.to_string());
+            self.save_config();
         }
         self.selected = Some(id.to_string());
         self.view = View::Instance;
     }
 
-    /// Changes an instance's config and saves it.
+    /// Changes an instance's config and saves it (after a drag, see `save_changes`).
     pub fn update_instance(&mut self, id: &str, f: impl FnOnce(&mut InstanceConfig)) {
         let Some(inst) = self.instances.iter_mut().find(|i| i.id == id) else {
             return;
         };
-        let inst = Arc::make_mut(inst);
-        f(&mut inst.cfg);
-        if let Err(e) = inst.save() {
-            let msg = format!("{e:#}");
-            self.toast(msg, true);
-        }
+        f(&mut Arc::make_mut(inst).cfg);
+        self.unsaved_instances.insert(id.to_string());
+        self.save_changes();
     }
 
     /// Moves every instance of group `old` to `new`; an empty `new` removes the group.
@@ -429,6 +562,17 @@ impl App {
             Msg::Head { uuid, icon }
         });
         None
+    }
+
+    /// Every account with its head, for account menus and the accounts table.
+    pub fn account_heads(&mut self) -> Vec<(Account, Option<egui::TextureId>)> {
+        let list = self.accounts.accounts.clone();
+        list.into_iter()
+            .map(|a| {
+                let head = self.head(&a);
+                (a, head)
+            })
+            .collect()
     }
 
     fn set_head(&mut self, uuid: String, icon: &Icon) {
@@ -490,12 +634,17 @@ impl App {
         });
     }
 
-    /// Starts the instance as the account with this uuid (the default account when None).
+    /// Starts the instance as the account with this uuid (the default account when None),
+    /// joining `server` instead of the instance's own join server when given.
     /// An instance can run several times in parallel; each run is its own `Session`.
-    pub fn launch(&mut self, id: &str, account: Option<&str>, verify: bool) {
-        let Some(inst) = self.instance(id).cloned() else {
+    pub fn launch(&mut self, id: &str, account: Option<&str>, verify: bool, server: Option<&str>) {
+        let Some(mut inst) = self.instance(id).cloned() else {
             return;
         };
+        if let Some(address) = server {
+            Arc::make_mut(&mut inst).cfg.join_server = address.to_string();
+        }
+        self.take_newer_logins();
         let account = match account {
             Some(uuid) => self
                 .accounts
@@ -545,10 +694,16 @@ impl App {
         });
         self.forget_old_sessions(id);
         self.sessions.push(session);
+        if self.cfg.show_log_on_launch {
+            self.select(id);
+            self.edit.page = EditPage::Log;
+        }
         if self.selected.as_deref() == Some(id) {
             self.edit.log_run = Some(run);
         }
 
+        // The other accounts too, so an in-game switcher finds them all logged in.
+        self.refresh_logins(Some(&account.uuid));
         let cfg = self.cfg.clone();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
@@ -616,6 +771,7 @@ impl App {
             Msg::Manifest(Ok(m)) => {
                 self.manifest_pending = false;
                 self.manifest = Some(m);
+                add::manifest_arrived(self);
             }
             Msg::Manifest(Err(e)) => {
                 self.manifest_pending = false;
@@ -624,7 +780,7 @@ impl App {
             Msg::FabricLoaders { game, result } => {
                 self.fabric_pending.remove(&game);
                 if let Ok(list) = &result {
-                    dialogs::loaders_arrived(self, &game, list);
+                    add::loaders_arrived(self, &game, list);
                     edit::loaders_arrived(self, &game, list);
                 }
                 self.fabric_loaders.insert(game, result);
@@ -642,6 +798,7 @@ impl App {
                     true,
                 ),
             },
+            Msg::LogFileRead { path, result } => self.edit.log_file_read(path, result),
             Msg::JavaScan(list) => {
                 self.java_scanning = false;
                 self.javas = list;
@@ -658,7 +815,7 @@ impl App {
             }
             Msg::DeviceCode(Ok(code)) => {
                 ctx.copy_text(code.user_code.clone());
-                crate::util::open_url(&code.verification_uri);
+                crate::util::open_url(&code.link());
                 let client_id = self.cfg.msa_client_id.clone();
                 let c = code.clone();
                 self.spawn(move || {
@@ -684,11 +841,41 @@ impl App {
                     Err(e) => self.toast(e, true),
                 }
             }
+            // An account removed while its refresh was running stays removed.
             Msg::AccountRefreshed(acc) => {
-                let selected = self.accounts.selected.clone();
-                self.accounts.upsert(acc);
-                self.accounts.selected = selected;
-                self.save_accounts();
+                if let Some(existing) = self.accounts.accounts.iter_mut().find(|a| a.uuid == acc.uuid) {
+                    *existing = acc.clone();
+                    self.save_accounts();
+                }
+                // Every login, not just this one: only the newer ones are written, and one that an
+                // earlier write missed gets there too.
+                if let Some(prism) = crate::prism::accounts_file(&self.cfg) {
+                    let all = self.accounts.accounts.clone();
+                    self.spawn(move || Msg::PrismShared(crate::prism::share(&prism, &all).map_err(err_str)));
+                }
+            }
+            Msg::ShortcutCreated(result) => match result {
+                Ok(path) => self.toast(format!("Shortcut created:\n{}", path.display()), false),
+                Err(e) => self.toast(format!("Couldn't create the shortcut: {e}"), true),
+            },
+            Msg::PrismShared(result) => {
+                if let Err(e) = result {
+                    self.toast(format!("Couldn't give the refreshed login to Prism Launcher: {e}"), true);
+                }
+            }
+            Msg::LoginsRefreshed(failed) => {
+                self.logins_refreshing = false;
+                // One line per reason, naming every account it applies to.
+                let mut by_reason: Vec<(String, Vec<String>)> = Vec::new();
+                for (name, reason) in failed {
+                    match by_reason.iter_mut().find(|(r, _)| *r == reason) {
+                        Some((_, names)) => names.push(name),
+                        None => by_reason.push((reason, vec![name])),
+                    }
+                }
+                for (reason, names) in by_reason {
+                    self.toast(format!("Couldn't refresh the login of {}: {reason}", names.join(", ")), true);
+                }
             }
             Msg::Search { generation, result } => {
                 if generation == self.browse.generation {
@@ -701,11 +888,11 @@ impl App {
                 // Drop textures of icons no list refers to any more.
                 self.mod_icons.retain(|_, (icon, _)| Arc::strong_count(icon) > 1);
             }
-            Msg::ModsInstalled { inst, result } => {
+            Msg::Downloaded { inst, kind, result } => {
                 self.browse.installing = false;
                 match result {
                     Ok(files) => {
-                        if self.browse.for_inst == inst {
+                        if self.browse.for_inst == inst && self.browse.kind == kind {
                             self.browse.queue.clear();
                         }
                         self.toast(format!("Installed {}", files.join(", ")), false)
@@ -713,13 +900,18 @@ impl App {
                     Err(e) => self.toast(e, true),
                 }
                 if let Some(i) = self.instance(&inst).cloned() {
-                    self.refresh_mods(&i);
+                    self.refresh_kind(&i, kind);
                 }
             }
             Msg::RemoteIcon { url, icon } => self.remote_icon_arrived(url, icon),
             Msg::Versions { project, result } => self.versions_arrived(project, result),
             Msg::DepNames { project, names } => self.dep_names_arrived(project, names),
-            Msg::Categories(r) => self.browse.categories = Some(r),
+            // Categories asked for before switching to another kind are dropped.
+            Msg::Categories { kind, result } => {
+                if kind == self.browse.kind {
+                    self.browse.categories = Some(result);
+                }
+            }
             Msg::PackList {
                 inst,
                 kind,
@@ -774,12 +966,6 @@ impl App {
                     return;
                 };
                 s.pid = Some(pid);
-                let inst = s.inst.clone();
-                if self.cfg.show_log_on_launch {
-                    self.select(&inst);
-                    self.edit.page = EditPage::Log;
-                    self.edit.log_run = Some(run);
-                }
                 if self.cfg.close_on_launch {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -828,9 +1014,14 @@ impl App {
         w.inactive.weak_bg_fill = Color32::TRANSPARENT;
         w.inactive.bg_stroke = egui::Stroke::NONE;
         ui.horizontal(|ui| {
-            if ui.button("➕  Add Instance").clicked() {
-                self.ensure_manifest();
-                self.dialog = Some(dialogs::Dialog::new_instance(self));
+            let adding = self.view == View::AddInstance;
+            if ui.selectable_label(adding, "➕  Add instance").clicked() {
+                if adding {
+                    self.adding = None;
+                    self.view = View::Instance;
+                } else {
+                    add::open(self);
+                }
             }
             ui.separator();
             let settings_open = matches!(self.view, View::Settings(_));
@@ -845,24 +1036,22 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let selected = self.accounts.selected().cloned();
                 let head = selected.as_ref().and_then(|a| self.head(a));
+                let accounts = self.account_heads();
                 let mut pick = None;
                 let mut manage = false;
                 let menu = |ui: &mut egui::Ui| {
-                    ui.label(RichText::new("Default account").color(theme::DIM_TEXT));
-                    for a in &self.accounts.accounts {
-                        let selected = self.accounts.selected().is_some_and(|s| s.uuid == a.uuid);
-                        let text = if a.is_microsoft() {
-                            a.name.clone()
-                        } else {
-                            format!("{} (offline)", a.name)
-                        };
-                        if ui.radio(selected, text).clicked() {
+                    theme::no_gaps(ui);
+                    for (a, head) in &accounts {
+                        let is_default = selected.as_ref().is_some_and(|s| s.uuid == a.uuid);
+                        if account_row(ui, Some(is_default), RowIcon::Head(*head), &account_label(a)).clicked() {
                             pick = Some(a.uuid.clone());
                             ui.close();
                         }
                     }
+                    ui.add_space(2.0);
                     ui.separator();
-                    if ui.button("Manage Accounts...").clicked() {
+                    ui.add_space(2.0);
+                    if account_row(ui, Some(false), RowIcon::Glyph("⚙"), "Manage accounts").clicked() {
                         manage = true;
                         ui.close();
                     }
@@ -906,6 +1095,7 @@ impl App {
             });
         }
 
+        let accounts = self.account_heads();
         let mut select = None;
         let mut launch = None;
         let mut toggle_group = None;
@@ -961,6 +1151,7 @@ impl App {
                             toggle_group = Some(name.clone());
                         }
                         resp.context_menu(|ui| {
+                            theme::no_gaps(ui);
                             if ui.button("Rename group...").clicked() {
                                 group_menu = Some((name.clone(), true));
                                 ui.close();
@@ -981,6 +1172,11 @@ impl App {
                     for &i in list {
                         let inst = self.instances[i].clone();
                         let resp = self.list_row(ui, &inst);
+                        if self.scroll_to_selected
+                            && self.selected.as_deref() == Some(inst.id.as_str())
+                        {
+                            resp.scroll_to_me(Some(egui::Align::Center));
+                        }
                         resp.dnd_set_drag_payload(DragInst(inst.id.clone()));
                         if dragging.as_ref().is_some_and(|d| d.0 != inst.id)
                             && resp.dnd_hover_payload::<DragInst>().is_some()
@@ -995,15 +1191,18 @@ impl App {
                         if let Some(p) = resp.dnd_release_payload::<DragInst>() {
                             dropped = Some((p.0.clone(), group.clone()));
                         }
-                        if resp.clicked() {
+                        // Rows can be dragged into groups, so egui would only click them on
+                        // release; they select on the press, like everything else.
+                        if resp.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
                             select = Some(inst.id.clone());
                         }
-                        if resp.double_clicked() {
+                        if dialogs::double_clicked(ui, &resp) {
                             launch = Some(inst.id.clone());
                         }
                         resp.context_menu(|ui| {
+                            theme::no_gaps(ui);
                             select = Some(inst.id.clone());
-                            if let Some(a) = instance_menu(ui, &self.accounts) {
+                            if let Some(a) = instance_menu(ui, &accounts) {
                                 menu_action = Some((inst.id.clone(), a));
                                 ui.close();
                             }
@@ -1032,6 +1231,7 @@ impl App {
                     dropped = Some((p.0.clone(), None));
                 }
             });
+        self.scroll_to_selected = false;
 
         // Name of the dragged instance follows the pointer.
         if let Some(d) = &dragging
@@ -1080,7 +1280,7 @@ impl App {
             self.select(&id);
         }
         if let Some(id) = launch {
-            self.launch(&id, None, false);
+            self.launch(&id, None, false, None);
         }
         if let Some((id, action)) = menu_action {
             self.run_action(&id, action);
@@ -1158,7 +1358,7 @@ impl App {
             return;
         };
         match action {
-            Action::Launch(account) => self.launch(id, account.as_deref(), false),
+            Action::Launch(account) => self.launch(id, account.as_deref(), false, None),
             Action::KillAll => {
                 let runs: Vec<u64> = self
                     .sessions
@@ -1179,6 +1379,7 @@ impl App {
             Action::Icon => {
                 self.dialog = Some(dialogs::Dialog::Icon {
                     inst: id.to_string(),
+                    icons: dialogs::icon_keys(),
                 })
             }
             Action::Group => {
@@ -1204,8 +1405,6 @@ impl App {
                 self.dialog = Some(dialogs::Dialog::Shortcut {
                     inst: id.to_string(),
                     account: None,
-                    desktop: true,
-                    start_menu: cfg!(windows),
                 })
             }
         }
@@ -1266,18 +1465,81 @@ pub enum Action {
     Shortcut,
 }
 
+/// What sits in the icon column of an account menu row.
+pub enum RowIcon {
+    /// A skin head, blank until it is loaded.
+    Head(Option<egui::TextureId>),
+    Glyph(&'static str),
+}
+
+pub fn account_label(account: &Account) -> String {
+    if account.is_microsoft() {
+        account.name.clone()
+    } else {
+        format!("{} (offline)", account.name)
+    }
+}
+
+/// A row of the account menus, laid out by hand so every icon and name starts at the same x:
+/// an optional check column (green ✔ on the default account), the icon, then the text.
+/// Hovering highlights the whole row.
+pub fn account_row(ui: &mut egui::Ui, checked: Option<bool>, icon: RowIcon, text: &str) -> egui::Response {
+    const PAD: f32 = 8.0;
+    const CHECK: f32 = 14.0;
+    const ICON: f32 = 16.0;
+    const GAP: f32 = 8.0;
+    let galley = egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button);
+    let check_width = if checked.is_some() { CHECK + GAP } else { 0.0 };
+    let width = PAD + check_width + ICON + GAP + galley.size().x + PAD * 2.0;
+    let resp = ui.allocate_response(egui::vec2(width, theme::BUTTON_HEIGHT), egui::Sense::click());
+    let rect = resp.rect;
+    let painter = ui.painter();
+    if resp.hovered() {
+        painter.rect_filled(rect, 2.0, ui.visuals().widgets.hovered.weak_bg_fill);
+    }
+    let mut x = rect.left() + PAD;
+    if checked == Some(true) {
+        painter.text(egui::pos2(x + CHECK / 2.0, rect.center().y), egui::Align2::CENTER_CENTER, "✔", egui::FontId::proportional(12.0), theme::HIGHLIGHT);
+    }
+    x += check_width;
+    let icon_rect = egui::Rect::from_min_size(egui::pos2(x, rect.center().y - ICON / 2.0), egui::vec2(ICON, ICON));
+    match icon {
+        RowIcon::Head(Some(tex)) => {
+            painter.image(tex, icon_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        RowIcon::Head(None) => {}
+        RowIcon::Glyph(glyph) => {
+            painter.text(icon_rect.center(), egui::Align2::CENTER_CENTER, glyph, egui::TextStyle::Button.resolve(ui.style()), theme::TEXT);
+        }
+    }
+    x += ICON + GAP;
+    painter.galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, theme::TEXT);
+    resp
+}
+
+/// Launch-as entries, one per account.
+pub fn launch_as_menu(ui: &mut egui::Ui, accounts: &[(Account, Option<egui::TextureId>)]) -> Option<Action> {
+    if accounts.is_empty() {
+        ui.label("No accounts");
+    }
+    let mut picked = None;
+    for (a, head) in accounts {
+        if account_row(ui, None, RowIcon::Head(*head), &account_label(a)).clicked() {
+            picked = Some(Action::Launch(Some(a.uuid.clone())));
+        }
+    }
+    picked
+}
+
 /// Right-click menu of an instance in the list.
-fn instance_menu(ui: &mut egui::Ui, accounts: &AccountStore) -> Option<Action> {
+fn instance_menu(ui: &mut egui::Ui, accounts: &[(Account, Option<egui::TextureId>)]) -> Option<Action> {
     let mut picked = None;
     if ui.button("▶  Launch").clicked() {
         picked = Some(Action::Launch(None));
     }
     ui.menu_button("▶  Launch as", |ui| {
-        for a in &accounts.accounts {
-            if ui.button(&a.name).clicked() {
-                picked = Some(Action::Launch(Some(a.uuid.clone())));
-            }
-        }
+        theme::no_gaps(ui);
+        picked = launch_as_menu(ui, accounts);
     });
     if ui.button("⏹  Kill all").clicked() {
         picked = Some(Action::KillAll);
@@ -1285,16 +1547,16 @@ fn instance_menu(ui: &mut egui::Ui, accounts: &AccountStore) -> Option<Action> {
     ui.separator();
     for (label, action) in [
         ("✏  Rename...", Action::Rename),
-        ("🖼  Change Icon...", Action::Icon),
-        ("🗀  Change Group...", Action::Group),
-        ("📂  Open Folder", Action::Folder),
+        ("🖼  Change icon...", Action::Icon),
+        ("🗀  Change group...", Action::Group),
+        ("📂  Open folder", Action::Folder),
         ("🗐  Copy...", Action::Copy),
     ] {
         if ui.button(label).clicked() {
             picked = Some(action);
         }
     }
-    if ui.button("🔗  Create Shortcut...").clicked() {
+    if ui.button("🔗  Create shortcut...").clicked() {
         picked = Some(Action::Shortcut);
     }
     ui.separator();
@@ -1304,17 +1566,28 @@ fn instance_menu(ui: &mut egui::Ui, accounts: &AccountStore) -> Option<Action> {
     picked
 }
 
+/// How often logins are checked for refreshing while the launcher is open.
+const LOGIN_CHECK: Duration = Duration::from_secs(3600);
+
 /// Called by the window for every frame: first `logic`, then `ui`.
 impl App {
     pub fn logic(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             self.handle(msg, ctx);
         }
+        // Changes held back during a drag are written in the frame it ends.
+        self.save_changes();
         // Only a launch that is still preparing (progress bar) needs timed redraws; running
         // games trigger redraws through their log output.
         if self.sessions.iter().any(|s| s.running && s.pid.is_none()) {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
+        let now = std::time::Instant::now();
+        if now >= self.next_login_check {
+            self.next_login_check = now + LOGIN_CHECK;
+            self.refresh_logins(None);
+        }
+        ctx.request_repaint_after(self.next_login_check - now);
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui) {
@@ -1341,6 +1614,7 @@ impl App {
         egui::CentralPanel::default().show_inside(ui, |ui| match self.view {
             View::Settings(page) => settings::show(self, ui, page),
             View::Instance => edit::show(self, ui),
+            View::AddInstance => add::show(self, ui),
         });
         dialogs::show(self, &ctx);
         self.handle_dropped_files(&ctx);

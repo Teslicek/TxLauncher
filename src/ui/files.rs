@@ -54,7 +54,7 @@ impl App {
         }
     }
 
-    /// Copies files dropped on the window (or picked with "Add file") into the instance.
+    /// Copies files dropped on the window (or picked with "Add file...") into the instance.
     /// `target` is the page's kind; None sorts each file by what it contains.
     pub fn add_files(&mut self, inst: &Instance, target: Option<Kind>, files: Vec<PathBuf>) {
         if files.is_empty() {
@@ -164,7 +164,7 @@ impl App {
                 .as_deref()
                 .and_then(|id| self.instance(id))
                 .cloned(),
-            View::Settings(_) => None,
+            View::Settings(_) | View::AddInstance => None,
         };
         let page_kind = page_kind(self.edit.page);
         if hovering {
@@ -249,6 +249,9 @@ fn ago(unix_ms: i64) -> String {
 const ROW: f32 = 38.0;
 
 pub fn page(app: &mut App, ui: &mut egui::Ui, inst: &Instance, kind: Kind) {
+    if app.browse.open && app.browse.kind == kind {
+        return super::browse::page(app, ui, inst);
+    }
     super::edit::page_title(ui, kind.label());
     let key = (inst.id.clone(), kind);
     if !app.packs.contains_key(&key) {
@@ -262,24 +265,31 @@ pub fn page(app: &mut App, ui: &mut egui::Ui, inst: &Instance, kind: Kind) {
         .collect();
     let worlds = kind == Kind::Worlds;
     let mut action = None;
+    // A pack's check box was clicked: (its path, on or off).
+    let mut toggle = None;
 
     egui::SidePanel::right("file_buttons")
         .exact_width(170.0)
         .show_inside(ui, |ui| {
             let some = !selected.is_empty();
-            let mut buttons = vec![("Add file...", "add", true)];
+            let mut buttons = Vec::new();
+            // Resource and shader packs are on Modrinth, like mods; worlds aren't.
+            if kind.modrinth_type().is_some() {
+                buttons.push(("Download packs", "download", true));
+            }
+            buttons.push(("Add file...", "add", true));
             if worlds {
                 buttons.push(("Delete", "remove", some));
                 buttons.push(("Open world folder", "open", selected.len() == 1));
             } else {
                 buttons.extend([
-                    ("Remove", "remove", some),
+                    ("Delete", "remove", some),
                     ("Enable", "enable", some),
                     ("Disable", "disable", some),
                 ]);
             }
             buttons.extend([
-                ("View folder", "folder", true),
+                ("Open folder", "folder", true),
                 ("Refresh", "refresh", true),
             ]);
             for (label, key, enabled) in buttons {
@@ -303,7 +313,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui, inst: &Instance, kind: Kind) {
             ui.horizontal(|ui| {
                 ui.label("Filter:");
                 ui.add(
-                    egui::TextEdit::singleline(&mut edit.files_filter).desired_width(f32::INFINITY),
+                    theme::text_field(&mut edit.files_filter).desired_width(f32::INFINITY),
                 );
             });
             let filter = edit.files_filter.to_lowercase();
@@ -327,7 +337,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui, inst: &Instance, kind: Kind) {
                         let what = kind.label().to_lowercase();
                         ui.label(
                             RichText::new(format!(
-                                "  No {what} yet. Use \"Add file\" or drop files here."
+                                "  No {what} yet. Use \"Add file...\" or drop files here."
                             ))
                             .color(theme::DIM_TEXT),
                         );
@@ -347,10 +357,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui, inst: &Instance, kind: Kind) {
                                             .interact_pointer_pos()
                                             .is_some_and(|p| p.x < resp.rect.left() + 28.0);
                                     if on_box {
-                                        action =
-                                            Some(if e.enabled { "disable1" } else { "enable1" });
-                                        edit.selected_files.clear();
-                                        edit.selected_files.insert(e.path.clone());
+                                        toggle = Some((e.path.clone(), !e.enabled));
                                     } else if ui.input(|i| i.modifiers.command) {
                                         if !edit.selected_files.remove(&e.path) {
                                             edit.selected_files.insert(e.path.clone());
@@ -360,7 +367,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui, inst: &Instance, kind: Kind) {
                                         edit.selected_files.insert(e.path.clone());
                                     }
                                 }
-                                if resp.double_clicked() && worlds {
+                                if dialogs::double_clicked(ui, &resp) && worlds {
                                     action = Some("open1");
                                     edit.selected_files.clear();
                                     edit.selected_files.insert(e.path.clone());
@@ -371,12 +378,17 @@ pub fn page(app: &mut App, ui: &mut egui::Ui, inst: &Instance, kind: Kind) {
                 });
         });
 
+    if let Some((path, on)) = toggle {
+        set_enabled(app, &path, on);
+        app.refresh_packs(inst, kind);
+    }
     let now_selected: Vec<packs::Entry> = list
         .iter()
         .filter(|e| app.edit.selected_files.contains(&e.path))
         .cloned()
         .collect();
     match action {
+        Some("download") => super::browse::open(app, inst, kind),
         Some("add") => {
             let filter: Option<crate::sysdialog::Filter> = match kind {
                 Kind::Worlds => Some(("Zipped world", &["zip"])),
@@ -404,15 +416,10 @@ pub fn page(app: &mut App, ui: &mut egui::Ui, inst: &Instance, kind: Kind) {
             app.edit.selected_files.clear();
             app.refresh_packs(inst, kind);
         }
-        Some(a @ ("enable" | "disable" | "enable1" | "disable1")) => {
-            let on = a.starts_with("enable");
+        Some(a @ ("enable" | "disable")) => {
             for e in &now_selected {
-                if let Err(err) = packs::set_enabled(e, on) {
-                    app.toast(format!("{}: {err:#}", e.file_name), true);
-                }
+                set_enabled(app, &e.path, a == "enable");
             }
-            // Paths change when renamed to/from .disabled.
-            app.edit.selected_files.clear();
             app.refresh_packs(inst, kind);
         }
         Some("open" | "open1") => {
@@ -423,6 +430,18 @@ pub fn page(app: &mut App, ui: &mut egui::Ui, inst: &Instance, kind: Kind) {
         Some("folder") => open_folder(app, inst.game_dir().join(kind.folder())),
         Some("refresh") => app.refresh_packs(inst, kind),
         _ => {}
+    }
+}
+
+/// Turns a pack on or off; a selected one stays selected under its new name.
+fn set_enabled(app: &mut App, path: &std::path::Path, on: bool) {
+    match crate::util::set_file_enabled(path, on) {
+        Ok(new) => {
+            if app.edit.selected_files.remove(path) {
+                app.edit.selected_files.insert(new);
+            }
+        }
+        Err(err) => app.toast(format!("{err:#}"), true),
     }
 }
 
@@ -450,26 +469,7 @@ fn row(
     };
     let mut x = rect.left();
     if checkbox {
-        let b = egui::Rect::from_center_size(
-            egui::pos2(x + 14.0, rect.center().y),
-            egui::vec2(13.0, 13.0),
-        );
-        painter.rect_filled(b, 2.0, theme::BASE);
-        painter.rect_stroke(
-            b,
-            2.0,
-            egui::Stroke::new(1.0, Color32::from_gray(130)),
-            egui::StrokeKind::Inside,
-        );
-        if e.enabled {
-            painter.text(
-                b.center(),
-                egui::Align2::CENTER_CENTER,
-                "✔",
-                egui::FontId::proportional(12.0),
-                theme::HIGHLIGHT,
-            );
-        }
+        theme::check_box(&painter, egui::pos2(x + 14.0, rect.center().y), e.enabled, false);
         x += 28.0;
     } else {
         x += 6.0;

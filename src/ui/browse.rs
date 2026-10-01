@@ -1,5 +1,6 @@
-//! "Download mods": Modrinth search with icons, sorting and categories, a detail panel for picking
-//! a version (with its changelog and optional dependencies), and a queue installed in one go.
+//! "Download mods / resource packs / shader packs": Modrinth search with icons, sorting and
+//! categories, a detail panel for picking a version (with its changelog and optional
+//! dependencies), and a queue installed in one go.
 
 use egui::{self, Color32, RichText};
 use std::collections::{HashMap, HashSet};
@@ -9,6 +10,7 @@ use super::{App, Msg, Res, err_str, theme};
 use crate::instance::Instance;
 use crate::modrinth::{self, Hit, SearchResponse, Sort, Version};
 use crate::mods::Icon;
+use crate::packs::Kind;
 
 /// Remote icons are shown at most this big, so they're decoded at this size.
 const REMOTE_ICON: u32 = 48;
@@ -19,6 +21,8 @@ const ROW_H: f32 = 64.0;
 
 pub struct BrowseState {
     pub open: bool,
+    /// What is being browsed: mods, resource packs or shader packs.
+    pub kind: Kind,
     /// Instance the results and the queue belong to.
     pub for_inst: String,
     pub query: String,
@@ -37,6 +41,7 @@ impl Default for BrowseState {
     fn default() -> Self {
         Self {
             open: false,
+            kind: Kind::Mods,
             for_inst: String::new(),
             query: String::new(),
             sort: Sort::Relevance,
@@ -187,19 +192,40 @@ impl App {
             return;
         }
         self.browse.categories = Some(Ok(Vec::new()));
-        self.spawn(|| Msg::Categories(modrinth::categories().map_err(err_str)));
+        let kind = self.browse.kind;
+        self.spawn(move || Msg::Categories {
+            kind,
+            result: modrinth::categories(project_type(kind)).map_err(err_str),
+        });
     }
 }
 
-/// Opens the page for an instance. The queue is kept only while it's for the same instance.
-pub fn open(app: &mut App, inst: &Instance) {
+fn project_type(kind: Kind) -> &'static str {
+    kind.modrinth_type()
+        .expect("only kinds that are on Modrinth are browsed")
+}
+
+/// The mod loader versions must be made for; packs work with any.
+fn loader(kind: Kind, inst: &Instance) -> Option<&'static str> {
+    (kind == Kind::Mods).then(|| super::edit::loader_name(inst))
+}
+
+/// Opens the page for an instance and kind. The queue is kept only while both stay the same.
+pub fn open(app: &mut App, inst: &Instance, kind: Kind) {
     app.browse.open = true;
-    if app.browse.for_inst != inst.id {
-        app.browse.for_inst = inst.id.clone();
-        app.browse.queue.clear();
-        app.browse.detail = None;
-        start_search(app, inst, 0);
+    if app.browse.for_inst == inst.id && app.browse.kind == kind {
+        return;
     }
+    let b = &mut app.browse;
+    if b.kind != kind {
+        b.kind = kind;
+        b.category = None;
+        b.categories = None;
+    }
+    b.for_inst = inst.id.clone();
+    b.queue.clear();
+    b.detail = None;
+    start_search(app, inst, 0);
 }
 
 fn start_search(app: &mut App, inst: &Instance, offset: u32) {
@@ -209,14 +235,20 @@ fn start_search(app: &mut App, inst: &Instance, offset: u32) {
     b.results = None;
     let generation = b.generation;
     let (query, sort, category) = (b.query.trim().to_string(), b.sort, b.category.clone());
-    let (game, loader) = (
-        inst.cfg.game_version.clone(),
-        super::edit::loader_name(inst),
-    );
+    let (kind, game) = (b.kind, inst.cfg.game_version.clone());
+    let loader = loader(kind, inst);
     app.spawn(move || Msg::Search {
         generation,
-        result: modrinth::search(&query, &game, loader, sort, category.as_deref(), offset)
-            .map_err(err_str),
+        result: modrinth::search(
+            &query,
+            project_type(kind),
+            &game,
+            loader,
+            sort,
+            category.as_deref(),
+            offset,
+        )
+        .map_err(err_str),
     });
 }
 
@@ -239,7 +271,7 @@ fn select(app: &mut App, inst: &Instance, hit: &Hit) {
     let project = hit.project_id.clone();
     let (game, loader) = (
         inst.cfg.game_version.clone(),
-        super::edit::loader_name(inst),
+        loader(app.browse.kind, inst),
     );
     app.spawn(move || {
         let result = modrinth::project_versions(&project, &game, loader).map_err(err_str);
@@ -273,19 +305,23 @@ fn icon_box(app: &mut App, ui: &mut egui::Ui, url: Option<&str>, rect: egui::Rec
 }
 
 pub fn page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
+    let kind = app.browse.kind;
     ui.horizontal(|ui| {
         if ui.button("⏴ Back").clicked() {
             app.browse.open = false;
         }
         ui.label(
-            RichText::new("Download mods from Modrinth")
-                .size(17.0)
-                .strong(),
+            RichText::new(format!(
+                "Download {} from Modrinth",
+                kind.label().to_lowercase()
+            ))
+            .size(17.0)
+            .strong(),
         );
     });
     ui.separator();
     if app.browse.for_inst != inst.id {
-        open(app, inst);
+        open(app, inst, kind);
     }
     app.load_categories();
 
@@ -293,7 +329,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
     ui.horizontal(|ui| {
         let b = &mut app.browse;
         let resp = ui.add(
-            egui::TextEdit::singleline(&mut b.query)
+            theme::text_field(&mut b.query)
                 .hint_text("Search")
                 .desired_width((ui.available_width() - 80.0).clamp(120.0, 400.0)),
         );
@@ -309,6 +345,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
         egui::ComboBox::from_id_salt("mod_sort")
             .selected_text(b.sort.label())
             .show_ui(ui, |ui| {
+                theme::no_gaps(ui);
                 for s in Sort::ALL {
                     if ui.selectable_value(&mut b.sort, s, s.label()).changed() {
                         search = true;
@@ -322,6 +359,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
             .selected_text(capitalize(&shown))
             .height(400.0)
             .show_ui(ui, |ui| {
+                theme::no_gaps(ui);
                 if ui.selectable_value(&mut b.category, None, "All").changed() {
                     search = true;
                 }
@@ -343,7 +381,16 @@ pub fn page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
                     None => {}
                 }
             });
-        ui.label(RichText::new(format!("Fabric {}", inst.cfg.game_version)).color(theme::DIM_TEXT));
+        // The Mods page only exists for Fabric instances; packs work with any.
+        let made_for = if kind == Kind::Mods {
+            "Fabric"
+        } else {
+            "Minecraft"
+        };
+        ui.label(
+            RichText::new(format!("{made_for} {}", inst.cfg.game_version))
+                .color(theme::DIM_TEXT),
+        );
     });
     if search {
         start_search(app, inst, 0);
@@ -376,7 +423,12 @@ fn capitalize(s: &str) -> String {
     }
 }
 
+/// Mod ids in the instance, to mark search results as installed. Packs carry no id that
+/// matches a Modrinth project, so none are marked.
 fn installed_ids(app: &App, inst: &Instance) -> HashSet<String> {
+    if app.browse.kind != Kind::Mods {
+        return HashSet::new();
+    }
     app.mods
         .get(&inst.id)
         .map(|l| l.iter().map(|m| m.mod_id.clone()).collect())
@@ -408,7 +460,13 @@ fn results_list(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             if results.hits.is_empty() {
-                ui.label(RichText::new("No mods found.").color(theme::DIM_TEXT));
+                ui.label(
+                    RichText::new(format!(
+                        "No {} found.",
+                        app.browse.kind.label().to_lowercase()
+                    ))
+                    .color(theme::DIM_TEXT),
+                );
             }
             for hit in &results.hits {
                 let (rect, resp) = ui.allocate_exact_size(
@@ -478,7 +536,7 @@ fn results_list(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
                 }
                 let button_rect = egui::Rect::from_center_size(
                     egui::pos2(rect.right() - 48.0, rect.center().y),
-                    egui::vec2(84.0, 24.0),
+                    egui::vec2(84.0, theme::BUTTON_HEIGHT),
                 );
                 let queued = app.browse.queue.iter().any(|q| q.project == hit.project_id);
                 let present = installed.contains(&hit.slug)
@@ -574,9 +632,14 @@ fn detail_panel(app: &mut App, ui: &mut egui::Ui) {
         app.browse.detail = None;
         return;
     }
+    let kind = app.browse.kind;
     ui.label(&hit.description);
     if ui.link("Open on modrinth.com").clicked() {
-        crate::util::open_url(&format!("https://modrinth.com/mod/{}", hit.slug));
+        crate::util::open_url(&format!(
+            "https://modrinth.com/{}/{}",
+            project_type(kind),
+            hit.slug
+        ));
     }
     ui.separator();
 
@@ -593,7 +656,10 @@ fn detail_panel(app: &mut App, ui: &mut egui::Ui) {
             return;
         }
         Some(Ok(v)) if v.is_empty() => {
-            ui.label("No version of this mod works with this instance's Minecraft version.");
+            ui.label(format!(
+                "No version of this {} works with this instance's Minecraft version.",
+                kind.singular()
+            ));
             return;
         }
         Some(Ok(v)) => v,
@@ -615,6 +681,7 @@ fn detail_panel(app: &mut App, ui: &mut egui::Ui) {
             .selected_text(label(&versions[d.pick]))
             .height(300.0)
             .show_ui(ui, |ui| {
+                theme::no_gaps(ui);
                 for (i, v) in versions.iter().enumerate() {
                     ui.selectable_value(&mut d.pick, i, label(v));
                 }
@@ -640,12 +707,12 @@ fn detail_panel(app: &mut App, ui: &mut egui::Ui) {
         ui.label(RichText::new("Optional:").strong());
         for p in &optional {
             let mut on = d.optional.contains(p);
-            if ui
-                .checkbox(
-                    &mut on,
-                    d.dep_names.get(p).map_or(p.as_str(), |s| s.as_str()),
-                )
-                .changed()
+            if theme::checkbox(
+                ui,
+                &mut on,
+                d.dep_names.get(p).map_or(p.as_str(), |s| s.as_str()),
+            )
+            .changed()
             {
                 if on {
                     d.optional.insert(p.clone());
@@ -772,10 +839,11 @@ fn queue_bar(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
                 ui.label("Installing...");
             } else {
                 let n = app.browse.queue.len();
+                let kind = app.browse.kind;
                 let label = if n == 1 {
-                    "Install 1 mod".to_string()
+                    format!("Install 1 {}", kind.singular())
                 } else {
-                    format!("Install {n} mods")
+                    format!("Install {n} {}", kind.label().to_lowercase())
                 };
                 if ui.button(RichText::new(label).strong()).clicked() {
                     install = true;
@@ -796,7 +864,9 @@ fn queue_bar(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
 }
 
 fn install_queue(app: &mut App, inst: &Instance) {
-    if app.running_count(&inst.id) > 0 {
+    let kind = app.browse.kind;
+    // A running game keeps its mod jars locked; packs can be added any time.
+    if kind == Kind::Mods && app.running_count(&inst.id) > 0 {
         app.toast("Close the game before installing mods.", true);
         return;
     }
@@ -811,10 +881,23 @@ fn install_queue(app: &mut App, inst: &Instance) {
     app.browse.installing = true;
     let (id, dir, game, loader) = (
         inst.id.clone(),
-        inst.mods_dir(),
+        inst.game_dir().join(kind.folder()),
         inst.cfg.game_version.clone(),
-        super::edit::loader_name(inst),
+        loader(kind, inst),
     );
+    if kind != Kind::Mods {
+        app.spawn(move || {
+            let result = std::fs::create_dir_all(&dir)
+                .map_err(anyhow::Error::from)
+                .and_then(|()| modrinth::install(&wanted, &game, None, &dir, &mut HashSet::new()));
+            Msg::Downloaded {
+                inst: id,
+                kind,
+                result: result.map_err(err_str),
+            }
+        });
+        return;
+    }
     let listed = app.mods.get(&inst.id).cloned().unwrap_or_default();
     app.spawn(move || {
         let result = (|| {
@@ -850,8 +933,9 @@ fn install_queue(app: &mut App, inst: &Instance) {
             }
             anyhow::Ok(done)
         })();
-        Msg::ModsInstalled {
+        Msg::Downloaded {
             inst: id,
+            kind,
             result: result.map_err(err_str),
         }
     });

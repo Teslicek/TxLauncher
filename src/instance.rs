@@ -39,8 +39,6 @@ pub struct InstanceConfig {
     /// Built-in icon key, or `file:<name>` for a PNG in the icons folder.
     pub icon: String,
     pub group: Option<String>,
-    /// Mods left alone by "Check for updates" (fabric.mod.json id, or file name for other jars).
-    pub pinned_mods: Vec<String>,
 }
 
 impl Default for InstanceConfig {
@@ -58,7 +56,6 @@ impl Default for InstanceConfig {
             join_server: String::new(),
             icon: "grass".into(),
             group: None,
-            pinned_mods: Vec::new(),
         }
     }
 }

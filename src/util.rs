@@ -91,15 +91,53 @@ pub fn load_or_default<T: DeserializeOwned + Default>(path: &Path) -> (T, Option
     }
 }
 
-/// Writes via a temp file + rename so a crash never leaves a half-written config.
 pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    write_atomic(path, &serde_json::to_vec_pretty(value)?)
+}
+
+/// Writes via a temp file + rename so a crash never leaves a half-written or empty file.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
-    std::fs::rename(&tmp, path)?;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    // Flushed to disk before the rename: otherwise a crash or power cut soon after can leave the
+    // renamed file full of zeros instead of either the old or the new contents.
+    let write = || {
+        let mut f = std::fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut f, bytes)?;
+        f.sync_all()
+    };
+    write().with_context(|| format!("writing {}", path.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
+}
+
+/// Standard or URL-safe base64, padding optional; None on any other character.
+pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0;
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b'\n' | b'\r' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
 }
 
 /// Folder name safe for Windows.
@@ -116,6 +154,24 @@ pub fn sanitize_name(name: &str) -> String {
         .collect();
     let s = s.trim().trim_end_matches('.').to_string();
     if s.is_empty() { "instance".into() } else { s }
+}
+
+/// Turns a mod or pack file on or off, the way launchers do it: off adds ".disabled" to its name.
+/// Returns its path afterwards.
+pub fn set_file_enabled(path: &Path, enabled: bool) -> Result<std::path::PathBuf> {
+    let name = path
+        .file_name()
+        .with_context(|| format!("{} has no file name", path.display()))?
+        .to_string_lossy();
+    let new_name = match (enabled, name.strip_suffix(".disabled")) {
+        (true, Some(on)) => on.to_string(),
+        (false, None) => format!("{name}.disabled"),
+        _ => return Ok(path.to_path_buf()),
+    };
+    let new_path = path.with_file_name(new_name);
+    std::fs::rename(path, &new_path)
+        .with_context(|| format!("renaming {}", path.display()))?;
+    Ok(new_path)
 }
 
 /// Opens a folder in Explorer / the file manager, creating it first.
@@ -293,6 +349,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn base64() {
+        assert_eq!(base64_decode("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(base64_decode("eyJhIjoxfQ==").unwrap(), br#"{"a":1}"#);
+        assert!(base64_decode("a$b").is_none());
+    }
+
+    #[test]
     fn hex_digits() {
         assert_eq!(hex(&[0x00, 0x0f, 0xa5, 0xff]), "000fa5ff");
     }
@@ -302,6 +365,22 @@ mod tests {
         let mut v = vec!["T10", "t2", "T1", "Alpha", "T1a"];
         v.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(v, ["Alpha", "T1", "T1a", "t2", "T10"]);
+    }
+
+    #[test]
+    fn enabling_and_disabling_files() {
+        let dir = std::env::temp_dir().join(format!("tx-enable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let on = dir.join("sodium.jar");
+        std::fs::write(&on, b"jar").unwrap();
+        let off = set_file_enabled(&on, false).unwrap();
+        assert_eq!(off, dir.join("sodium.jar.disabled"));
+        assert!(off.is_file() && !on.exists());
+        // Already off: nothing happens.
+        assert_eq!(set_file_enabled(&off, false).unwrap(), off);
+        assert_eq!(set_file_enabled(&off, true).unwrap(), on);
+        assert!(on.is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

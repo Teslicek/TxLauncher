@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::mods::{ICON_SIZE, Icon};
+use crate::nbt::{self, Tag};
 use crate::zipread::Zip;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -32,6 +33,24 @@ impl Kind {
             Kind::ResourcePacks => "Resource packs",
             Kind::ShaderPacks => "Shader packs",
             Kind::Worlds => "Worlds",
+        }
+    }
+    /// One item of this kind, lowercase ("resource pack").
+    pub fn singular(self) -> &'static str {
+        match self {
+            Kind::Mods => "mod",
+            Kind::ResourcePacks => "resource pack",
+            Kind::ShaderPacks => "shader pack",
+            Kind::Worlds => "world",
+        }
+    }
+    /// Modrinth's project type for this kind; worlds aren't on Modrinth.
+    pub fn modrinth_type(self) -> Option<&'static str> {
+        match self {
+            Kind::Mods => Some("mod"),
+            Kind::ResourcePacks => Some("resourcepack"),
+            Kind::ShaderPacks => Some("shader"),
+            Kind::Worlds => None,
         }
     }
 }
@@ -239,102 +258,21 @@ pub fn level_info(gz: &[u8]) -> Option<LevelInfo> {
         .take(64 << 20)
         .read_to_end(&mut raw)
         .ok()?;
-    let mut r = Nbt { b: &raw, pos: 0 };
-    // Root: a named compound.
-    if r.u8()? != 10 {
+    let root = nbt::read(&raw).ok()?;
+    let Some(Tag::Compound(data)) = nbt::get(&root, "Data") else {
         return None;
-    }
-    r.string()?;
+    };
     let mut info = LevelInfo::default();
-    r.compound(&mut Vec::new(), &mut info)?;
+    for (name, tag) in data {
+        match (name.as_str(), tag) {
+            ("LevelName", Tag::String(s)) => info.name = Some(s.clone()),
+            ("LastPlayed", Tag::Long(v)) => info.last_played = Some(*v),
+            ("GameType", Tag::Int(v)) => info.game_type = Some(*v),
+            ("hardcore", Tag::Byte(v)) => info.hardcore = *v != 0,
+            _ => {}
+        }
+    }
     Some(info)
-}
-
-/// Just enough NBT to walk level.dat and pick out a few values.
-struct Nbt<'a> {
-    b: &'a [u8],
-    pos: usize,
-}
-
-impl Nbt<'_> {
-    fn take(&mut self, n: usize) -> Option<&[u8]> {
-        let s = self.b.get(self.pos..self.pos.checked_add(n)?)?;
-        self.pos += n;
-        Some(s)
-    }
-    fn u8(&mut self) -> Option<u8> {
-        Some(self.take(1)?[0])
-    }
-    fn i32(&mut self) -> Option<i32> {
-        Some(i32::from_be_bytes(self.take(4)?.try_into().ok()?))
-    }
-    fn i64(&mut self) -> Option<i64> {
-        Some(i64::from_be_bytes(self.take(8)?.try_into().ok()?))
-    }
-    fn string(&mut self) -> Option<String> {
-        let len = u16::from_be_bytes(self.take(2)?.try_into().ok()?) as usize;
-        Some(String::from_utf8_lossy(self.take(len)?).into_owned())
-    }
-
-    /// Walks a compound's tags, recording the interesting ones found under Data.
-    fn compound(&mut self, path: &mut Vec<String>, info: &mut LevelInfo) -> Option<()> {
-        loop {
-            let tag = self.u8()?;
-            if tag == 0 {
-                return Some(());
-            }
-            let name = self.string()?;
-            let in_data = path.len() == 1 && path[0] == "Data";
-            match (tag, in_data, name.as_str()) {
-                (8, true, "LevelName") => info.name = Some(self.string()?),
-                (4, true, "LastPlayed") => info.last_played = Some(self.i64()?),
-                (3, true, "GameType") => info.game_type = Some(self.i32()?),
-                (1, true, "hardcore") => info.hardcore = self.u8()? != 0,
-                _ => {
-                    // Nesting deeper than level.dat ever needs is treated as damage.
-                    if path.len() > 64 {
-                        return None;
-                    }
-                    path.push(name);
-                    let r = self.payload(tag, path, info);
-                    path.pop();
-                    r?;
-                }
-            }
-        }
-    }
-
-    fn payload(&mut self, tag: u8, path: &mut Vec<String>, info: &mut LevelInfo) -> Option<()> {
-        match tag {
-            1 => drop(self.take(1)?),
-            2 => drop(self.take(2)?),
-            3 | 5 => drop(self.take(4)?),
-            4 | 6 => drop(self.take(8)?),
-            7 => {
-                let n = self.i32()?.max(0) as usize;
-                self.take(n)?;
-            }
-            8 => drop(self.string()?),
-            9 => {
-                let inner = self.u8()?;
-                let n = self.i32()?.max(0);
-                for _ in 0..n {
-                    self.payload(inner, path, info)?;
-                }
-            }
-            10 => self.compound(path, info)?,
-            11 => {
-                let n = self.i32()?.max(0) as usize;
-                self.take(n.checked_mul(4)?)?;
-            }
-            12 => {
-                let n = self.i32()?.max(0) as usize;
-                self.take(n.checked_mul(8)?)?;
-            }
-            _ => return None,
-        }
-        Some(())
-    }
 }
 
 /// Where a dropped file or folder belongs, judged by what's inside it.
@@ -475,19 +413,6 @@ fn extract_world(src: &Path, saves: &Path) -> Result<String> {
     Ok(dest.file_name().unwrap().to_string_lossy().into_owned())
 }
 
-pub fn set_enabled(e: &Entry, enabled: bool) -> Result<()> {
-    if e.enabled == enabled {
-        return Ok(());
-    }
-    let new_name = if enabled {
-        e.file_name.trim_end_matches(".disabled").to_string()
-    } else {
-        format!("{}.disabled", e.file_name)
-    };
-    std::fs::rename(&e.path, e.path.with_file_name(new_name))?;
-    Ok(())
-}
-
 pub fn delete(e: &Entry) -> Result<()> {
     if e.path.is_dir() {
         std::fs::remove_dir_all(&e.path)?;
@@ -624,7 +549,7 @@ mod tests {
         let packs = list(&game.join("resourcepacks"), Kind::ResourcePacks);
         assert_eq!(packs.len(), 1);
         assert_eq!(packs[0].description, "folder pack");
-        set_enabled(&packs[0], false).unwrap();
+        crate::util::set_file_enabled(&packs[0].path, false).unwrap();
         let packs = list(&game.join("resourcepacks"), Kind::ResourcePacks);
         assert!(!packs[0].enabled);
         delete(&packs[0]).unwrap();

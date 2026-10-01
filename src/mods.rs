@@ -194,17 +194,6 @@ fn entry(path: &Path) -> ModEntry {
     }
 }
 
-impl ModEntry {
-    /// Key used in InstanceConfig::pinned_mods.
-    pub fn pin_key(&self) -> String {
-        if self.mod_id.is_empty() {
-            self.file_name.trim_end_matches(".disabled").to_string()
-        } else {
-            self.mod_id.clone()
-        }
-    }
-}
-
 /// sha1 per (path, size, modified time), so a jar is only hashed again after it changes.
 type HashKey = (PathBuf, u64, Option<std::time::SystemTime>);
 static HASH_CACHE: std::sync::LazyLock<
@@ -242,18 +231,6 @@ pub fn with_hashes(entries: &[ModEntry]) -> Vec<ModEntry> {
     out
 }
 
-pub fn set_enabled(m: &ModEntry, enabled: bool) -> Result<()> {
-    if m.enabled == enabled {
-        return Ok(());
-    }
-    let new_name = if enabled {
-        m.file_name.trim_end_matches(".disabled").to_string()
-    } else {
-        format!("{}.disabled", m.file_name)
-    };
-    std::fs::rename(&m.path, m.path.with_file_name(new_name))?;
-    Ok(())
-}
 
 pub fn delete(m: &ModEntry) -> Result<()> {
     Ok(std::fs::remove_file(&m.path)?)

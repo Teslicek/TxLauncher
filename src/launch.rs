@@ -115,6 +115,13 @@ pub struct Prepared {
     pub display: String,
 }
 
+impl Prepared {
+    /// The command, as the log shows it.
+    pub fn command_line(&self) -> String {
+        format!("Command: {} {}", log_argument(&self.java.to_string_lossy()), self.display)
+    }
+}
+
 pub fn resolve_version(inst: &Instance, refresh: bool) -> Result<VersionJson> {
     match &inst.cfg.loader {
         Loader::Vanilla => mojang::vanilla_version(&inst.cfg.game_version, refresh),
@@ -135,6 +142,7 @@ pub fn prepare(
     // Each run gets its own natives folder so a second copy of the instance can start while the
     // first one still has its DLLs loaded.
     let run_tag = format!("{}-{}", account.name, util::unix_millis());
+    let mut steps = Steps::start();
 
     // Settings the user typed are checked before anything is downloaded.
     let min = inst.cfg.min_memory_mb.unwrap_or(cfg.min_memory_mb);
@@ -158,11 +166,12 @@ pub fn prepare(
             inst.cfg.loader.label()
         )
     })?;
+    steps.done("version");
     let required_java = version.java_version.as_ref().map_or(8, |j| j.major_version);
     let jar_id = version.jar.clone().unwrap_or_else(|| version.id.clone());
 
     // Java first: the runtime download can run alongside nothing else, so do it before game files.
-    let java = match &inst.cfg.java_path {
+    let (java, java_major) = match &inst.cfg.java_path {
         Some(p) => {
             if !p.exists() {
                 bail!(
@@ -185,7 +194,7 @@ pub fn prepare(
                     "The selected Java is 32-bit and can't use more than about 1400 MiB. Lower the maximum memory or pick a 64-bit Java."
                 );
             }
-            p.clone()
+            (p.clone(), info.major)
         }
         None => {
             let component = version
@@ -198,10 +207,14 @@ pub fn prepare(
                     )
                     .to_string()
                 });
-            java::ensure_runtime(&component, progress, verify)
-                .with_context(|| format!("Couldn't get Java {required_java} ({component})"))?
+            // Mojang's runtime for a version is the Java it asks for.
+            let exe = java::ensure_runtime(&component, progress, verify)
+                .with_context(|| format!("Couldn't get Java {required_java} ({component})"))?;
+            (exe, required_java)
         }
     };
+
+    steps.done("java");
 
     // Libraries, natives and the client jar.
     let mut downloads = Vec::new();
@@ -234,7 +247,8 @@ pub fn prepare(
         client.sha1.clone(),
         client.size,
     ));
-    classpath.push(client_jar);
+    let client_index = classpath.len();
+    classpath.push(client_jar.clone());
 
     // Log4j config (also carries Mojang's Log4Shell fix for old versions).
     let mut log_arg = None;
@@ -251,6 +265,13 @@ pub fn prepare(
 
     progress.stage("Downloading libraries");
     net::download_many(downloads, progress, verify)?;
+    if let Some(sha1) = &client.sha1 {
+        match unpacked_jar(&client_jar, sha1) {
+            Ok(unpacked) => classpath[client_index] = unpacked,
+            Err(e) => log.push(format!("Using the packed Minecraft jar: {e:#}"), Level::Warn),
+        }
+    }
+    steps.done("libraries");
 
     // Assets.
     let asset_ref = version
@@ -286,6 +307,7 @@ pub fn prepare(
         })
         .collect();
     net::download_many(asset_dls, progress, verify)?;
+    steps.done("assets");
 
     progress.stage("Preparing");
     let game_dir = inst.game_dir();
@@ -295,6 +317,7 @@ pub fn prepare(
     let natives_dir = inst.natives_dir().join(util::sanitize_name(&run_tag));
     clean_old_natives(&inst.natives_dir());
     extract_natives(&natives, &natives_dir)?;
+    steps.done("natives");
 
     let log_config = log_arg.and_then(|(arg, path)| {
         plain_log_config(&path).map(|p| arg.replace("${path}", &p.to_string_lossy()))
@@ -373,6 +396,10 @@ pub fn prepare(
     };
 
     let mut args = vec![format!("-Xms{min}M"), format!("-Xmx{max}M")];
+    // Before the user's arguments, so theirs win.
+    if java_major >= 12 {
+        args.extend(RETURN_UNUSED_HEAP.iter().map(|a| a.to_string()));
+    }
     args.extend(global_args);
     args.extend(instance_args);
     match &log_config {
@@ -406,6 +433,7 @@ pub fn prepare(
             ]);
         }
     }
+    drop_labels(&mut args, &mut game_args);
     let server = inst.cfg.join_server.trim();
     if !server.is_empty() {
         let quick_play = version.arguments.as_ref().is_some_and(|a| {
@@ -425,6 +453,23 @@ pub fn prepare(
         }
     }
 
+    let aot = match java_major >= 25 {
+        true => startup_cache(&java, &args, &natives_dir, &util::sanitize_name(&run_tag)).map(Some),
+        false => Ok(None),
+    };
+    match aot {
+        Ok(Some(Aot::Use(path))) => {
+            args.push(format!("-XX:AOTCache={}", path.display()));
+            log.launcher("Startup cache: used");
+        }
+        Ok(Some(Aot::Record(path))) => {
+            args.push(format!("-XX:AOTCacheOutput={}", path.display()));
+            log.launcher("Startup cache: recording this start; Java saves it when the game closes normally, and later starts are faster");
+        }
+        Ok(None) => log.launcher(format!("Startup cache: not used, it needs Java 25 or newer (this is Java {java_major})")),
+        Err(e) => log.push(format!("Startup cache not used: {e:#}"), Level::Warn),
+    }
+
     args.push(version.main_class.clone());
     args.extend(game_args);
 
@@ -437,22 +482,239 @@ pub fn prepare(
                 a.clone()
             }
         })
-        .map(|a| {
-            if a.len() > 300 {
-                format!("{}... ({} chars)", &a[..120], a.len())
-            } else {
-                a
-            }
-        })
+        .map(|a| log_argument(&a))
         .collect::<Vec<_>>()
         .join(" ");
+    steps.done("arguments");
     log.launcher(format!("Java: {}", java.display()));
+    log.launcher(steps.summary());
     Ok(Prepared {
         java,
         args,
         game_dir,
         display,
     })
+}
+
+/// JVM arguments from version files that only label the launch or target other hardware.
+/// HeapDumpPath: Mojang puts "minecraft.exe" in the command line so Intel's graphics driver
+/// recognises the game; heap dumps are never written there.
+const DROPPED_JVM_ARGS: [&str; 3] = [
+    "-XX:HeapDumpPath=MojangTricksIntelDriversForPerformance",
+    "-Dminecraft.launcher.brand=",
+    "-Dminecraft.launcher.version=",
+];
+
+/// Game arguments (each followed by its value) that the official launcher fills for telemetry,
+/// Xbox and its own labels; this launcher only ever had placeholders for them.
+const DROPPED_GAME_ARGS: [&str; 3] = ["--clientId", "--xuid", "--versionType"];
+
+/// Leaves out the arguments above, so the command holds only what the game uses.
+fn drop_labels(jvm: &mut Vec<String>, game: &mut Vec<String>) {
+    jvm.retain(|a| !DROPPED_JVM_ARGS.iter().any(|d| a.starts_with(d)));
+    let mut kept = Vec::with_capacity(game.len());
+    let mut args = std::mem::take(game).into_iter();
+    while let Some(a) = args.next() {
+        if DROPPED_GAME_ARGS.contains(&a.as_str()) {
+            args.next();
+            continue;
+        }
+        kept.push(a);
+    }
+    *game = kept;
+}
+
+/// An argument as the log shows it: quoted when it has a space, so the line reads as the
+/// separate arguments Java got, and cut short past 300 characters (the class path).
+fn log_argument(arg: &str) -> String {
+    let count = arg.chars().count();
+    let (text, note) = if count > 300 {
+        (arg.chars().take(120).collect(), format!("... ({count} chars)"))
+    } else {
+        (arg.to_string(), String::new())
+    };
+    if arg.contains(' ') || arg.is_empty() {
+        format!("\"{text}\"{note}")
+    } else {
+        format!("{text}{note}")
+    }
+}
+
+enum Aot {
+    Use(PathBuf),
+    /// This start records the cache into the file.
+    Record(PathBuf),
+}
+
+/// Java 25+ can save what a start loaded, linked and found hot in an AOT cache, and reuse it
+/// (measured on 26.3 with 73 mods, with `unpacked_jar`: 6.8 s to the title screen, 5.2 s). Java
+/// only uses a cache made by the same Java build, with the same class path (the Minecraft version
+/// and loader) and the JVM options that shape it (`cache_key_arg`), so it is named by those alone:
+/// instances with the same version and loader share it, and like downloaded libraries it is kept,
+/// so going back to an earlier Java or setting finds its cache again. Mods aren't on the class
+/// path, so they don't count.
+///
+/// Recording: each recording start gets a file of its own, which Java writes when that game
+/// closes normally (a killed game writes nothing, and blocks nothing). The next start keeps the
+/// first finished one as the cache; others, from copies started together, are the same cache
+/// again and are removed.
+fn startup_cache(java: &Path, jvm_args: &[String], natives_dir: &Path, run: &str) -> Result<Aot> {
+    let meta = std::fs::metadata(java).with_context(|| format!("reading {}", java.display()))?;
+    let modified = meta.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_secs();
+    // The natives folder is new for every run, so it isn't part of the name.
+    let natives = natives_dir.to_string_lossy();
+    let mut key = format!("{}\n{}\n{modified}", java.display(), meta.len());
+    for a in jvm_args.iter().filter(|a| !a.contains(natives.as_ref())).filter_map(|a| cache_key_arg(a)) {
+        key.push('\n');
+        key.push_str(&a);
+    }
+    let name = &util::hex(&crate::hash::sha1(key.as_bytes()))[..16];
+    let dir = paths::cache().join("aot");
+    let done = dir.join(format!("{name}.aot"));
+    if done.exists() {
+        return Ok(Aot::Use(done));
+    }
+    let finished: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    let file = e.file_name().to_string_lossy().into_owned();
+                    file.starts_with(&format!("{name}.")) && file.ends_with(".recording.aot")
+                })
+                .filter(|e| e.metadata().is_ok_and(|m| m.len() > 0))
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default();
+    // One still being written is open, and can't be renamed yet.
+    if let Some(kept) = finished.iter().find(|f| std::fs::rename(f, &done).is_ok()) {
+        for extra in finished.iter().filter(|f| *f != kept) {
+            let _ = std::fs::remove_file(extra);
+        }
+        return Ok(Aot::Use(done));
+    }
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(Aot::Record(dir.join(format!("{name}.{run}.recording.aot"))))
+}
+
+/// What a JVM option adds to the startup cache's name. Tested on Java 27: a cache made with 4 GB
+/// was used with 2 or 8 GB, other memory tuning and other -D properties, and refused with a
+/// different garbage collector, a heap of 32 GB or more (objects are laid out differently) or
+/// different module options. So memory counts only as over or under 32 GB, the others that
+/// didn't matter are left out, and anything else is kept.
+fn cache_key_arg(arg: &str) -> Option<String> {
+    if arg.starts_with("-Xms") || arg.starts_with("-XX:G1PeriodicGCInterval=") || arg.contains("HeapFreeRatio=") {
+        return None;
+    }
+    if let Some(max) = arg.strip_prefix("-Xmx") {
+        return match heap_bytes(max) {
+            Some(bytes) if bytes < 32 << 30 => None,
+            Some(_) => Some("heap of 32 GB or more".into()),
+            None => Some(arg.to_string()),
+        };
+    }
+    if arg.starts_with("-D") && !arg.starts_with("-Djdk.module.") {
+        return None;
+    }
+    Some(arg.to_string())
+}
+
+/// A -Xmx size (4096M, 4g, 1073741824) in bytes.
+fn heap_bytes(size: &str) -> Option<u64> {
+    let (digits, unit) = match size.char_indices().last()? {
+        (i, c) if c.is_ascii_alphabetic() => (&size[..i], c.to_ascii_lowercase()),
+        _ => (size, 'b'),
+    };
+    let shift = match unit {
+        'b' => 0,
+        'k' => 10,
+        'm' => 20,
+        'g' => 30,
+        't' => 40,
+        _ => return None,
+    };
+    digits.parse::<u64>().ok()?.checked_mul(1 << shift)
+}
+
+/// An uncompressed, unsigned copy of the Minecraft jar, made once per jar (by its SHA-1). The
+/// game reads about 11,000 classes from it at startup: unpacking each cost ~0.3 s of a 7 s start.
+/// Mojang signs the jar, so Java also checked every class against a SHA-384 digest in a 5 MB
+/// manifest, and recording the startup cache (`startup_cache`) took 26 s over the signed jar.
+/// Nothing needs the signature, so the copy keeps only the manifest's main section.
+fn unpacked_jar(jar: &Path, sha1: &str) -> Result<PathBuf> {
+    let dir = paths::cache().join("unpacked-jars");
+    let path = dir.join(format!("{sha1}.unsigned.jar"));
+    if path.exists() {
+        return Ok(path);
+    }
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    // Another launch may be writing the same copy: each writes its own file, the rename is atomic.
+    let tmp = dir.join(format!("{sha1}.{}.part", std::process::id()));
+    let made = crate::zipread::stored_copy(jar, &tmp, unsigned).and_then(|()| Ok(std::fs::rename(&tmp, &path)?));
+    if made.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    made.with_context(|| format!("unpacking {}", jar.display()))?;
+    Ok(path)
+}
+
+/// Leaves a jar's signature out: the signature files, and the per-file digests after the
+/// manifest's main section.
+fn unsigned(name: &str, data: Vec<u8>) -> Option<Vec<u8>> {
+    let upper = name.to_ascii_uppercase();
+    if let Some(file) = upper.strip_prefix("META-INF/")
+        && !file.contains('/')
+    {
+        if [".SF", ".RSA", ".DSA", ".EC"].iter().any(|ext| file.ends_with(ext)) {
+            return None;
+        }
+        if file == "MANIFEST.MF" {
+            let text = String::from_utf8_lossy(&data);
+            let main = text.split("\r\n\r\n").next().unwrap_or("").split("\n\n").next().unwrap_or("");
+            return Some(format!("{}\r\n\r\n", main.trim_end()).into_bytes());
+        }
+    }
+    Some(data)
+}
+
+/// G1 grows the heap fast while the game loads and keeps it: at the title screen 1.5 GB of heap
+/// held about 250 MB of live data. These make it hand unused heap back to Windows (measured on
+/// 26.3 with 73 mods: 2.6 GB private memory down to 1.55 GB, startup time unchanged). The first
+/// needs Java 12.
+const RETURN_UNUSED_HEAP: [&str; 3] = [
+    "-XX:G1PeriodicGCInterval=10000",
+    "-XX:MinHeapFreeRatio=10",
+    "-XX:MaxHeapFreeRatio=30",
+];
+
+/// How long each step of `prepare` took, for the log.
+struct Steps {
+    started: std::time::Instant,
+    last: std::time::Instant,
+    done: Vec<(&'static str, std::time::Duration)>,
+}
+
+impl Steps {
+    fn start() -> Self {
+        let now = std::time::Instant::now();
+        Self { started: now, last: now, done: Vec::new() }
+    }
+
+    fn done(&mut self, step: &'static str) {
+        let now = std::time::Instant::now();
+        self.done.push((step, now - self.last));
+        self.last = now;
+    }
+
+    /// "Prepared in 412 ms (version 3 ms, java 150 ms, ...)".
+    fn summary(&self) -> String {
+        let parts: Vec<String> = self
+            .done
+            .iter()
+            .map(|(step, d)| format!("{step} {} ms", d.as_millis()))
+            .collect();
+        format!("Prepared in {} ms ({})", self.started.elapsed().as_millis(), parts.join(", "))
+    }
 }
 
 /// Pre-1.7 asset layouts expect real file names instead of hashed objects.
@@ -552,11 +814,7 @@ fn plain_log_config(path: &Path) -> Option<PathBuf> {
 
 /// Starts the game, streams its output into `log`, and resolves when it exits.
 pub fn run(prepared: Prepared, log: Arc<LogBuffer>, on_start: impl FnOnce(u32)) -> Result<Exit> {
-    log.launcher(format!(
-        "Command: {} {}",
-        prepared.java.display(),
-        prepared.display
-    ));
+    log.launcher(prepared.command_line());
     let mut cmd = std::process::Command::new(&prepared.java);
     cmd.args(&prepared.args)
         .current_dir(&prepared.game_dir)
@@ -642,9 +900,13 @@ fn push_tail(tail: &Mutex<VecDeque<String>>, line: &str) {
     t.push_back(line.to_string());
 }
 
-/// Starts the game with output going straight to `log_file`, for when the launcher exits right away.
+/// Starts the game with its output added to `log_file`, for when the launcher exits right away.
 pub fn spawn_detached(prepared: Prepared, log_file: &Path) -> Result<std::process::Child> {
-    let out = std::fs::File::create(log_file)?;
+    let out = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(log_file)
+        .with_context(|| format!("opening {}", log_file.display()))?;
     let err = out.try_clone()?;
     let mut cmd = std::process::Command::new(&prepared.java);
     cmd.args(&prepared.args)
@@ -684,6 +946,57 @@ pub fn kill(pid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_name_ignores_what_java_ignores() {
+        for same in ["-Xms512M", "-Xmx4096M", "-Xmx8g", "-XX:G1PeriodicGCInterval=10000", "-XX:MaxHeapFreeRatio=30", "-Dlog4j.configurationFile=x.xml"] {
+            assert_eq!(cache_key_arg(same), None, "{same}");
+        }
+        assert_eq!(cache_key_arg("-Xmx40G").as_deref(), Some("heap of 32 GB or more"));
+        assert_eq!(cache_key_arg("-Xmx32768m").as_deref(), Some("heap of 32 GB or more"));
+        for kept in ["-XX:+UseZGC", "--add-exports", "java.base/jdk.internal.misc=ALL-UNNAMED", "-Djdk.module.showModuleResolution=true", "-Xmxnonsense"] {
+            assert_eq!(cache_key_arg(kept).as_deref(), Some(kept));
+        }
+        assert_eq!(heap_bytes("1073741824"), Some(1 << 30));
+        assert_eq!(heap_bytes("4096M"), Some(4096 << 20));
+    }
+
+    #[test]
+    fn drops_label_arguments() {
+        let strs = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut jvm = strs(&[
+            "-Xmx4G",
+            "-XX:HeapDumpPath=MojangTricksIntelDriversForPerformance_javaw.exe_minecraft.exe.heapdump",
+            "-Dminecraft.launcher.brand=TxLauncher",
+            "-XX:StackShadowPages=32",
+        ]);
+        let mut game = strs(&["--username", "Steve", "--clientId", "0", "--xuid", "0", "--versionType", "release", "--uuid", "u"]);
+        drop_labels(&mut jvm, &mut game);
+        assert_eq!(jvm, strs(&["-Xmx4G", "-XX:StackShadowPages=32"]));
+        assert_eq!(game, strs(&["--username", "Steve", "--uuid", "u"]));
+    }
+
+    #[test]
+    fn logged_arguments() {
+        assert_eq!(log_argument("-Xmx4096M"), "-Xmx4096M");
+        assert_eq!(log_argument(r"-Dp=C:\26.3 Mods\x"), r#""-Dp=C:\26.3 Mods\x""#);
+        assert_eq!(log_argument(""), "\"\"");
+        // Cut by characters, so a long path with accents doesn't split one.
+        let long = "č".repeat(400);
+        assert_eq!(log_argument(&long), format!("{}... (400 chars)", "č".repeat(120)));
+    }
+
+    #[test]
+    fn leaves_the_signature_out() {
+        let manifest = b"Manifest-Version: 1.0\r\nMain-Class: net.minecraft.client.Main\r\n\r\nName: a.class\r\nSHA-384-Digest: abc\r\n\r\n";
+        let kept = unsigned("META-INF/MANIFEST.MF", manifest.to_vec()).unwrap();
+        assert_eq!(kept, b"Manifest-Version: 1.0\r\nMain-Class: net.minecraft.client.Main\r\n\r\n");
+        assert!(unsigned("META-INF/MOJANGCS.SF", b"x".to_vec()).is_none());
+        assert!(unsigned("META-INF/MOJANGCS.RSA", b"x".to_vec()).is_none());
+        // Only the jar's own signature: files deeper in META-INF and classes stay.
+        assert!(unsigned("META-INF/versions/9/a.SF", b"x".to_vec()).is_some());
+        assert_eq!(unsigned("a/B.class", b"cafe".to_vec()).unwrap(), b"cafe");
+    }
 
     #[test]
     fn levels() {

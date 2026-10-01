@@ -151,19 +151,24 @@ fn encode(s: &str) -> String {
     out
 }
 
+/// Searches projects of `project_type` (mod, resourcepack, shader) for a game version. `loader`
+/// narrows it to one mod loader; packs work with any.
 pub fn search(
     query: &str,
+    project_type: &str,
     game_version: &str,
-    loader: &str,
+    loader: Option<&str>,
     sort: Sort,
     category: Option<&str>,
     offset: u32,
 ) -> Result<SearchResponse> {
     let mut facets = vec![
-        json!(["project_type:mod"]),
-        json!([format!("categories:{loader}")]),
+        json!([format!("project_type:{project_type}")]),
         json!([format!("versions:{game_version}")]),
     ];
+    if let Some(l) = loader {
+        facets.push(json!([format!("categories:{l}")]));
+    }
     if let Some(c) = category {
         facets.push(json!([format!("categories:{c}")]));
     }
@@ -177,12 +182,12 @@ pub fn search(
     net::get_json(&url)
 }
 
-/// Mod categories (not loaders or resolutions), sorted by name.
-pub fn categories() -> Result<Vec<String>> {
+/// Categories of a project type (not loaders, features or resolutions), sorted by name.
+pub fn categories(project_type: &str) -> Result<Vec<String>> {
     let all: Vec<Category> = net::get_json(&format!("{}/tag/category", api()))?;
     let mut names: Vec<String> = all
         .into_iter()
-        .filter(|c| c.project_type == "mod" && c.header == "categories")
+        .filter(|c| c.project_type == project_type && c.header == "categories")
         .map(|c| c.name)
         .collect();
     names.sort();
@@ -209,14 +214,20 @@ pub fn fetch_bytes(url: &str) -> Result<Vec<u8>> {
         .body)
 }
 
-/// Compatible versions of a project, newest first.
-pub fn project_versions(project: &str, game_version: &str, loader: &str) -> Result<Vec<Version>> {
-    let url = format!(
-        "{}/project/{project}/version?loaders={}&game_versions={}",
+/// Compatible versions of a project, newest first. `loader` is for mods; packs have none.
+pub fn project_versions(
+    project: &str,
+    game_version: &str,
+    loader: Option<&str>,
+) -> Result<Vec<Version>> {
+    let mut url = format!(
+        "{}/project/{project}/version?game_versions={}",
         api(),
-        encode(&json!([loader]).to_string()),
         encode(&json!([game_version]).to_string())
     );
+    if let Some(l) = loader {
+        url.push_str(&format!("&loaders={}", encode(&json!([l]).to_string())));
+    }
     net::get_json(&url)
 }
 
@@ -260,14 +271,14 @@ pub fn download_file(file: &VersionFile, dir: &Path) -> Result<()> {
     net::download_one(&dl)
 }
 
-/// Installs projects (at a chosen version, or the newest compatible one) plus their required
-/// dependencies. `installed` holds project ids already present in the instance and is extended
-/// with what gets installed. Returns installed file names.
+/// Installs projects into `dir` (at a chosen version, or the newest compatible one) plus their
+/// required dependencies. `installed` holds project ids already present in the instance and is
+/// extended with what gets installed. Returns installed file names.
 pub fn install(
     wanted: &[(String, Option<String>)],
     game_version: &str,
-    loader: &str,
-    mods_dir: &Path,
+    loader: Option<&str>,
+    dir: &Path,
     installed: &mut HashSet<String>,
 ) -> Result<Vec<String>> {
     let mut done = Vec::new();
@@ -282,11 +293,14 @@ pub fn install(
                 .into_iter()
                 .next()
                 .with_context(|| {
-                    format!("{project_id} has no version for {loader} {game_version}")
+                    format!(
+                        "{project_id} has no version for {} {game_version}",
+                        loader.unwrap_or("Minecraft")
+                    )
                 })?,
         };
         let file = v.primary_file().context("version has no files")?;
-        download_file(file, mods_dir).with_context(|| format!("downloading {}", file.filename))?;
+        download_file(file, dir).with_context(|| format!("downloading {}", file.filename))?;
         installed.insert(v.project_id.clone());
         installed.insert(project_id);
         done.push(file.filename.clone());
@@ -307,4 +321,36 @@ pub fn install(
         }
     }
     Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Resource and shader packs: search, versions without a loader, and installing one; mods
+    /// by loader. Needs internet access; run with --ignored.
+    #[test]
+    #[ignore]
+    fn real_modrinth() {
+        for kind in ["resourcepack", "shader"] {
+            let found = search("", kind, "1.21.8", None, Sort::Downloads, None, 0).unwrap();
+            assert!(!found.hits.is_empty(), "no {kind} for 1.21.8");
+            let project = &found.hits[0].project_id;
+            let versions = project_versions(project, "1.21.8", None).unwrap();
+            assert!(!versions.is_empty(), "{kind} {project} has no 1.21.8 version");
+            assert!(!categories(kind).unwrap().is_empty());
+        }
+        // Mods still go by loader.
+        let mods = search("sodium", "mod", "1.21.8", Some("fabric"), Sort::Relevance, None, 0)
+            .unwrap();
+        let versions = project_versions(&mods.hits[0].project_id, "1.21.8", Some("fabric")).unwrap();
+        assert!(!versions.is_empty());
+        let dir = std::env::temp_dir().join(format!("tx-modrinth-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pack = search("", "resourcepack", "1.21.8", None, Sort::Downloads, None, 0).unwrap();
+        let wanted = [(pack.hits[0].project_id.clone(), None)];
+        let files = install(&wanted, "1.21.8", None, &dir, &mut HashSet::new()).unwrap();
+        assert!(dir.join(&files[0]).is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

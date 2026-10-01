@@ -1,5 +1,6 @@
 //! Minimal zip reader: what the launcher needs from jars and packs (list entries, read one,
-//! extract). Stored and deflate entries, zip64 sizes, CRC checked. No writing, no encryption.
+//! extract). Stored and deflate entries, zip64 sizes, CRC checked. No encryption. Writing is
+//! only `stored_copy`.
 
 use anyhow::{Context, Result, bail};
 use std::fs::File;
@@ -204,6 +205,76 @@ impl<R: Read + Seek> Zip<R> {
     }
 }
 
+/// Writes `src` again with every entry uncompressed, same names and order, to `dst`. Java then
+/// reads classes straight from the file instead of inflating each one. `edit` sees each entry's
+/// name and contents and returns what to write, or None to leave the entry out. No zip64: a jar
+/// with more than 65535 entries or over 4 GiB is refused.
+pub fn stored_copy(src: &Path, dst: &Path, edit: impl Fn(&str, Vec<u8>) -> Option<Vec<u8>>) -> Result<()> {
+    let mut zip = Zip::open(src)?;
+    if zip.entries.len() > 0xFFFF {
+        bail!("{} has too many entries to copy", src.display());
+    }
+    let mut out = std::io::BufWriter::new(File::create(dst).with_context(|| format!("creating {}", dst.display()))?);
+    let mut central = Vec::new();
+    let mut offset: u64 = 0;
+    let mut count: u16 = 0;
+    // 1980-01-01 00:00, the earliest DOS date; the times aren't used.
+    let (time, date) = (0u16, 0x21u16);
+    for i in 0..zip.entries.len() {
+        let mut data = Vec::with_capacity(zip.entries[i].size as usize);
+        zip.extract(i, &mut data, u32::MAX as u64)?;
+        let e = &zip.entries[i];
+        let Some(data) = edit(&e.name, data) else {
+            continue;
+        };
+        count += 1;
+        let mut crc = flate2::Crc::new();
+        crc.update(&data);
+        let crc = crc.sum();
+        let local_at = u32::try_from(offset).context("the copy would pass 4 GiB")?;
+        let size = u32::try_from(data.len()).context("an entry would pass 4 GiB")?;
+        let name = e.name.as_bytes();
+        let fixed = |b: &mut Vec<u8>| {
+            b.extend(0u16.to_le_bytes());
+            b.extend(0u16.to_le_bytes());
+            b.extend(time.to_le_bytes());
+            b.extend(date.to_le_bytes());
+            b.extend(crc.to_le_bytes());
+            b.extend(size.to_le_bytes());
+            b.extend(size.to_le_bytes());
+            b.extend((name.len() as u16).to_le_bytes());
+            b.extend(0u16.to_le_bytes());
+        };
+        let mut local = Vec::with_capacity(30 + name.len());
+        local.extend(0x0403_4b50u32.to_le_bytes());
+        local.extend(10u16.to_le_bytes());
+        fixed(&mut local);
+        local.extend(name);
+        out.write_all(&local)?;
+        out.write_all(&data)?;
+        central.extend(0x0201_4b50u32.to_le_bytes());
+        central.extend(10u16.to_le_bytes());
+        central.extend(10u16.to_le_bytes());
+        fixed(&mut central);
+        // Comment length, disk number, internal and external attributes.
+        central.extend([0u8; 10]);
+        central.extend(local_at.to_le_bytes());
+        central.extend(name);
+        offset += (local.len() + data.len()) as u64;
+    }
+    let central_at = u32::try_from(offset).context("the copy would pass 4 GiB")?;
+    out.write_all(&central)?;
+    out.write_all(&0x0605_4b50u32.to_le_bytes())?;
+    out.write_all(&[0u8; 4])?;
+    out.write_all(&count.to_le_bytes())?;
+    out.write_all(&count.to_le_bytes())?;
+    out.write_all(&(central.len() as u32).to_le_bytes())?;
+    out.write_all(&central_at.to_le_bytes())?;
+    out.write_all(&[0u8; 2])?;
+    out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,6 +352,34 @@ mod tests {
             z.entries[2].safe_path().is_none(),
             "path escaping the folder refused"
         );
+    }
+
+    #[test]
+    fn stored_copy_keeps_every_entry() {
+        let dir = std::env::temp_dir().join(format!("tx-stored-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, dst) = (dir.join("in.jar"), dir.join("out.jar"));
+        std::fs::write(&src, sample()).unwrap();
+        stored_copy(&src, &dst, |_, data| Some(data)).unwrap();
+        let mut copy = Zip::open(&dst).unwrap();
+        let names: Vec<&str> = copy.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["a.txt", "dir/b.txt", "../evil"]);
+        assert!(copy.entries.iter().all(|e| e.method == 0));
+        assert_eq!(
+            copy.read("dir/b.txt", 100).unwrap().unwrap(),
+            b"deflated deflated deflated deflated"
+        );
+        // Entries can be changed (the CRC follows) or left out.
+        stored_copy(&src, &dst, |name, data| match name {
+            "a.txt" => Some(b"changed".to_vec()),
+            "../evil" => None,
+            _ => Some(data),
+        })
+        .unwrap();
+        let mut copy = Zip::open(&dst).unwrap();
+        assert_eq!(copy.entries.len(), 2);
+        assert_eq!(copy.read("a.txt", 100).unwrap().unwrap(), b"changed");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

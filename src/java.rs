@@ -64,6 +64,8 @@ pub fn parse_major(version: &str) -> u32 {
 pub fn probe(exe: &Path) -> Option<JavaInstall> {
     let mut cmd = std::process::Command::new(probe_exe(exe));
     cmd.args(["-XshowSettings:properties", "-version"]);
+    // Options in the environment are for the game; a wrong one mustn't make Java look broken.
+    cmd.env_remove("JDK_JAVA_OPTIONS").env_remove("JAVA_TOOL_OPTIONS");
     no_window(&mut cmd);
     let out = crate::util::output_with_timeout(cmd, std::time::Duration::from_secs(10))?;
     let text = String::from_utf8_lossy(&out.stderr);

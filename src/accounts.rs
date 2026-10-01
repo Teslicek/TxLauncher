@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::path::Path;
 use std::time::Duration;
 
 use crate::net::{self, Body};
@@ -35,6 +36,12 @@ impl Account {
             kind: AccountKind::Offline,
         }
     }
+    pub fn expires_at(&self) -> i64 {
+        match &self.kind {
+            AccountKind::Microsoft { expires_at, .. } => *expires_at,
+            AccountKind::Offline => 0,
+        }
+    }
     pub fn is_microsoft(&self) -> bool {
         matches!(self.kind, AccountKind::Microsoft { .. })
     }
@@ -48,11 +55,14 @@ impl Account {
         if self.is_microsoft() { "msa" } else { "legacy" }
     }
     /// True if the Minecraft token is missing or expires within 5 minutes.
+    /// The Minecraft token runs out within 5 minutes: refresh before using it.
     pub fn needs_refresh(&self) -> bool {
-        match &self.kind {
-            AccountKind::Microsoft { expires_at, .. } => util::unix_now() + 300 >= *expires_at,
-            AccountKind::Offline => false,
-        }
+        self.is_microsoft() && util::unix_now() + 300 >= self.expires_at()
+    }
+    /// Less than 12 hours left, when Prism refreshes too: keeping every login refreshed at least
+    /// daily keeps Microsoft's refresh token from running out.
+    pub fn should_refresh(&self) -> bool {
+        self.is_microsoft() && util::unix_now() + 12 * 3600 >= self.expires_at()
     }
 }
 
@@ -82,8 +92,38 @@ impl AccountStore {
     pub fn load_checked() -> (Self, Option<String>) {
         util::load_or_default(&paths::accounts_file())
     }
-    pub fn save(&self) -> Result<()> {
+    /// Saves, first taking newer logins another launcher process wrote (a desktop shortcut
+    /// refreshes and saves on its own), so their fresh tokens aren't overwritten with old ones.
+    pub fn save(&mut self) -> Result<()> {
+        self.take_newer_logins(None)?;
         util::write_json(&paths::accounts_file(), self)
+    }
+    /// Takes logins newer than the ones in memory from accounts.json and, when given, from
+    /// Prism Launcher's accounts.json (see `prism`). Returns whether Prism had newer ones, which
+    /// accounts.json doesn't have yet.
+    pub fn take_newer_logins(&mut self, prism: Option<&Path>) -> Result<bool> {
+        let path = paths::accounts_file();
+        if path.exists() {
+            self.merge_newer(util::read_json::<AccountStore>(&path)?.accounts);
+        }
+        match prism {
+            Some(prism) => Ok(self.merge_newer(crate::prism::logins(prism)?)),
+            None => Ok(false),
+        }
+    }
+    /// Returns whether any login was taken.
+    fn merge_newer(&mut self, others: Vec<Account>) -> bool {
+        let mut taken = false;
+        for theirs in others {
+            let Some(mine) = self.accounts.iter_mut().find(|a| a.uuid == theirs.uuid) else {
+                continue;
+            };
+            if theirs.expires_at() > mine.expires_at() {
+                mine.kind = theirs.kind;
+                taken = true;
+            }
+        }
+        taken
     }
     pub fn selected(&self) -> Option<&Account> {
         let sel = self.selected.as_deref();
@@ -112,7 +152,10 @@ impl AccountStore {
 
 const MS_TOKEN_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
 const MS_DEVICE_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode";
-const SCOPE: &str = "XboxLive.signin offline_access";
+/// Exactly what Prism Launcher asks for (launcher/minecraft/auth/steps/MSAStep.cpp). Both use the
+/// same client ID and share logins; renewing a login with other scopes than it was signed in with
+/// fails (AADSTS70000), and accounts signed in through Prism only agreed to these.
+const SCOPE: &str = "XboxLive.SignIn XboxLive.offline_access";
 
 #[derive(Deserialize, Clone, Debug)]
 pub struct DeviceCode {
@@ -121,6 +164,13 @@ pub struct DeviceCode {
     pub verification_uri: String,
     pub expires_in: u64,
     pub interval: u64,
+}
+
+impl DeviceCode {
+    /// The sign-in page with the code already filled in (`otc`, as Prism Launcher uses it).
+    pub fn link(&self) -> String {
+        format!("{}?otc={}", self.verification_uri, self.user_code)
+    }
 }
 
 #[derive(Deserialize)]
@@ -213,6 +263,9 @@ pub fn refresh(client_id: &str, account: &Account) -> Result<Account> {
     let AccountKind::Microsoft { refresh_token, .. } = &account.kind else {
         return Ok(account.clone());
     };
+    if let Err(e) = crate::validate::client_id(client_id) {
+        bail!("The Microsoft client ID in Settings > Accounts is missing or wrong. {e}");
+    }
     let resp = net::send(
         true,
         MS_TOKEN_URL,
@@ -227,11 +280,14 @@ pub fn refresh(client_id: &str, account: &Account) -> Result<Account> {
     if !resp.is_success() {
         let desc = serde_json::from_slice::<MsError>(&resp.body)
             .map(|e| e.error_description)
-            .unwrap_or_default();
-        let short = desc.split(" Trace ID").next().unwrap_or("").trim();
+            .map_err(|_| String::from_utf8_lossy(&resp.body).into_owned());
+        // Microsoft's text is long; its error code (AADSTS...) is enough to look it up.
+        let code = match &desc {
+            Ok(d) => d.split(':').next().unwrap_or(d).trim().to_string(),
+            Err(raw) => format!("HTTP {}: {raw}", resp.status),
+        };
         bail!(
-            "The Microsoft login for {} expired; log in again in Settings > Accounts. {short}",
-            account.name
+            "Microsoft no longer accepts the saved login ({code}). Sign in again with \"Add Microsoft\" in Settings > Accounts."
         );
     }
     let token: MsToken = resp.json()?;
@@ -343,6 +399,35 @@ fn minecraft_login(ms_access: String, ms_refresh: String) -> Result<Account> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn microsoft(uuid: &str, token: &str, expires_at: i64) -> Account {
+        Account {
+            uuid: uuid.into(),
+            name: uuid.into(),
+            kind: AccountKind::Microsoft {
+                refresh_token: token.into(),
+                access_token: token.into(),
+                expires_at,
+            },
+        }
+    }
+
+    /// A login refreshed by another process wins over an older one in memory, never the reverse,
+    /// and accounts only one side has are left alone.
+    #[test]
+    fn keeps_the_newest_login() {
+        let mut mine = AccountStore {
+            accounts: vec![microsoft("a", "old", 100), microsoft("b", "fresh", 300), Account::offline("Steve")],
+            selected: None,
+        };
+        let disk = AccountStore {
+            accounts: vec![microsoft("a", "new", 200), microsoft("b", "stale", 250), microsoft("c", "other", 999)],
+            selected: None,
+        };
+        mine.merge_newer(disk.accounts);
+        let tokens: Vec<&str> = mine.accounts.iter().map(|a| a.access_token()).collect();
+        assert_eq!(tokens, ["new", "fresh", "0"]);
+    }
 
     #[test]
     fn offline() {

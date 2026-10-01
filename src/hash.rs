@@ -281,7 +281,6 @@ unsafe fn compress_sha_ni(state: &mut [u32; 5], data: &[u8]) {
     state[4] = _mm_extract_epi32(e0, 3) as u32;
 }
 
-#[cfg(test)]
 pub fn sha1(data: &[u8]) -> [u8; 20] {
     let mut h = Sha1::new();
     h.update(data);

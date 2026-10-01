@@ -1,18 +1,11 @@
 //! Shortcuts that start an instance directly (`txlauncher --launch <id> [--account <name>]`).
-//! Windows: .lnk files with the instance's icon on the Desktop and/or in the Start menu (from
-//! where Windows lets you pin them to the taskbar). Linux: .desktop files.
+//! Windows: a .lnk file with the instance's icon on the Desktop. Linux: a .desktop file there.
 
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
 use crate::instance::Instance;
 use crate::{icon_art, paths, util};
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Place {
-    Desktop,
-    StartMenu,
-}
 
 /// Arguments the shortcut passes to the launcher.
 pub fn arguments(inst: &Instance, account: Option<&str>) -> Vec<String> {
@@ -33,15 +26,12 @@ pub fn link_name(inst: &Instance, account: Option<&str>) -> String {
     util::sanitize_name(&name)
 }
 
-/// Creates the shortcuts and returns where they were written.
-pub fn create(inst: &Instance, account: Option<&str>, places: &[Place]) -> Result<Vec<PathBuf>> {
-    if places.is_empty() {
-        bail!("Choose at least one place for the shortcut.");
-    }
+/// Creates the shortcut on the Desktop and returns where it was written.
+pub fn create(inst: &Instance, account: Option<&str>) -> Result<PathBuf> {
     let exe = std::env::current_exe().context("finding the launcher executable")?;
     let dir = paths::icons().join("shortcuts");
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    platform::create(inst, account, places, &exe, &dir)
+    platform::create(inst, account, &exe, &dir)
 }
 
 #[cfg_attr(not(windows), allow(dead_code))] // used by the Windows shortcut code
@@ -73,42 +63,25 @@ pub fn windows_quote(arg: &str) -> String {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))] // used by the Windows shortcut code
-/// PowerShell script that writes the .lnk files and prints their paths.
-pub fn powershell_script(
-    inst: &Instance,
-    account: Option<&str>,
-    places: &[Place],
-    exe: &Path,
-    icon: &Path,
-) -> String {
+/// PowerShell script that writes the .lnk file and prints its path.
+pub fn powershell_script(inst: &Instance, account: Option<&str>, exe: &Path, icon: &Path) -> String {
     let lit = |s: &str| format!("'{}'", s.replace('\'', "''"));
     let args: Vec<String> = arguments(inst, account)
         .iter()
         .map(|a| windows_quote(a))
         .collect();
-    let mut script =
-        String::from("$ErrorActionPreference='Stop';$sh=New-Object -ComObject WScript.Shell;");
-    for place in places {
-        let folder = match place {
-            Place::Desktop => "[Environment]::GetFolderPath('Desktop')".to_string(),
-            Place::StartMenu => format!(
-                "(Join-Path ([Environment]::GetFolderPath('Programs')) {})",
-                lit(paths::APP_NAME)
-            ),
-        };
-        script.push_str(&format!(
-            "$d={folder};New-Item -ItemType Directory -Force -Path $d | Out-Null;$p=Join-Path $d {name};\
-             $s=$sh.CreateShortcut($p);$s.TargetPath={exe};$s.Arguments={args};$s.WorkingDirectory={wd};\
-             $s.IconLocation={icon};$s.Description={desc};$s.Save();Write-Output $p;",
-            name = lit(&format!("{}.lnk", link_name(inst, account))),
-            exe = lit(&exe.to_string_lossy()),
-            args = lit(&args.join(" ")),
-            wd = lit(&exe.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()),
-            icon = lit(&format!("{},0", icon.to_string_lossy())),
-            desc = lit(&format!("Launch {} with {}", inst.cfg.name, paths::APP_NAME)),
-        ));
-    }
-    script
+    format!(
+        "$ErrorActionPreference='Stop';$sh=New-Object -ComObject WScript.Shell;\
+         $p=Join-Path ([Environment]::GetFolderPath('Desktop')) {name};\
+         $s=$sh.CreateShortcut($p);$s.TargetPath={exe};$s.Arguments={args};$s.WorkingDirectory={wd};\
+         $s.IconLocation={icon};$s.Description={desc};$s.Save();Write-Output $p;",
+        name = lit(&format!("{}.lnk", link_name(inst, account))),
+        exe = lit(&exe.to_string_lossy()),
+        args = lit(&args.join(" ")),
+        wd = lit(&exe.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()),
+        icon = lit(&format!("{},0", icon.to_string_lossy())),
+        desc = lit(&format!("Launch {} with {}", inst.cfg.name, paths::APP_NAME)),
+    )
 }
 
 /// Contents of a Linux .desktop entry.
@@ -145,17 +118,11 @@ pub fn desktop_entry(inst: &Instance, account: Option<&str>, exe: &Path, icon: &
 mod platform {
     use super::*;
 
-    pub fn create(
-        inst: &Instance,
-        account: Option<&str>,
-        places: &[Place],
-        exe: &Path,
-        dir: &Path,
-    ) -> Result<Vec<PathBuf>> {
+    pub fn create(inst: &Instance, account: Option<&str>, exe: &Path, dir: &Path) -> Result<PathBuf> {
         let icon = dir.join(format!("{}.ico", util::sanitize_name(&inst.id)));
         std::fs::write(&icon, icon_art::ico_bytes(&inst.cfg.icon)?)
             .with_context(|| format!("writing {}", icon.display()))?;
-        let script = powershell_script(inst, account, places, exe, &icon);
+        let script = powershell_script(inst, account, exe, &icon);
         let mut cmd = std::process::Command::new("powershell");
         cmd.args([
             "-NoProfile",
@@ -181,11 +148,11 @@ mod platform {
                     .unwrap_or("unknown error")
             );
         }
-        Ok(String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| PathBuf::from(l.trim()))
-            .collect())
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let Some(path) = stdout.lines().map(str::trim).find(|l| !l.is_empty()) else {
+            bail!("PowerShell didn't say where it wrote the shortcut: {stdout:?}");
+        };
+        Ok(PathBuf::from(path))
     }
 }
 
@@ -193,13 +160,7 @@ mod platform {
 mod platform {
     use super::*;
 
-    pub fn create(
-        inst: &Instance,
-        account: Option<&str>,
-        places: &[Place],
-        exe: &Path,
-        dir: &Path,
-    ) -> Result<Vec<PathBuf>> {
+    pub fn create(inst: &Instance, account: Option<&str>, exe: &Path, dir: &Path) -> Result<PathBuf> {
         let icon = dir.join(format!("{}.png", util::sanitize_name(&inst.id)));
         std::fs::write(
             &icon,
@@ -211,23 +172,13 @@ mod platform {
             paths::APP_NAME.to_lowercase(),
             link_name(inst, account).replace(' ', "_")
         );
-        let mut written = Vec::new();
-        for place in places {
-            let folder = match place {
-                Place::Desktop => paths::desktop_dir().context("no home folder")?,
-                Place::StartMenu => paths::data_dir()
-                    .context("no home folder")?
-                    .join("applications"),
-            };
-            std::fs::create_dir_all(&folder)
-                .with_context(|| format!("creating {}", folder.display()))?;
-            let path = folder.join(&file);
-            std::fs::write(&path, &entry).with_context(|| format!("writing {}", path.display()))?;
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
-            written.push(path);
-        }
-        Ok(written)
+        let folder = paths::desktop_dir().context("no home folder")?;
+        std::fs::create_dir_all(&folder).with_context(|| format!("creating {}", folder.display()))?;
+        let path = folder.join(&file);
+        std::fs::write(&path, &entry).with_context(|| format!("writing {}", path.display()))?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+        Ok(path)
     }
 }
 
@@ -264,7 +215,6 @@ mod tests {
         let s = powershell_script(
             &i,
             Some("Alt User"),
-            &[Place::Desktop, Place::StartMenu],
             Path::new("C:\\Tx\\txlauncher.exe"),
             Path::new("C:\\ic.ico"),
         );
@@ -272,8 +222,8 @@ mod tests {
         // The file name is sanitised for Windows; the instance id in the arguments is kept as is.
         assert!(s.contains("'Tom_s PvP (1.8) (Alt User).lnk'"));
         assert!(s.contains("$s.Arguments='--launch \"Tom''s PvP (1.8)\" --account \"Alt User\"'"));
-        assert!(s.contains("GetFolderPath('Programs')"));
-        assert_eq!(s.matches("$s.Save()").count(), 2);
+        assert!(s.contains("GetFolderPath('Desktop')"));
+        assert_eq!(s.matches("$s.Save()").count(), 1);
     }
 
     #[test]

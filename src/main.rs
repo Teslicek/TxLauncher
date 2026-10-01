@@ -12,11 +12,15 @@ mod launch;
 mod modrinth;
 mod mods;
 mod mojang;
+mod nbt;
 mod net;
 mod packs;
 mod paths;
+mod prism;
+mod servers;
 mod shortcut;
 mod skin;
+mod soft;
 mod sysdialog;
 mod ui;
 mod util;
@@ -51,6 +55,7 @@ fn main() {
         title: paths::APP_NAME,
         size: [1000.0, 650.0],
         min_size: [700.0, 420.0],
+        placement: config::Config::saved_window(),
         // The grass block as the window/taskbar icon.
         icon: icon_art::resize(
             &icon_art::Rgba {
@@ -93,17 +98,35 @@ fn launch_headless(name: &str, account_name: Option<&str>) -> Result<()> {
             .cloned()
             .context("No account. Add one in the launcher's Accounts settings first.")?,
     };
+    let prism = prism::accounts_file(&cfg);
+    store.take_newer_logins(prism.as_deref())?;
+    if let Some(newer) = store.accounts.iter().find(|a| a.uuid == account.uuid) {
+        account = newer.clone();
+    }
     if account.needs_refresh() {
         account = accounts::refresh(&cfg.msa_client_id, &account)?;
         let selected = store.selected.clone();
         store.upsert(account.clone());
         store.selected = selected;
         store.save()?;
+        if let Some(prism) = &prism {
+            prism::share(prism, std::slice::from_ref(&account))?;
+        }
     }
     let progress = net::Progress::default();
-    let log = launch::LogBuffer::default();
-    let prepared = launch::prepare(&inst, &account, &cfg, &progress, &log, false)?;
     let log_path = inst.launch_log(&account.name);
+    // The launcher's own lines first, then the game's output is added to the same file.
+    let log = launch::LogBuffer::with_file(&log_path);
+    log.launcher(format!(
+        "Launching {} ({} {}) as {}",
+        inst.cfg.name,
+        inst.cfg.game_version,
+        inst.cfg.loader.label(),
+        account.name
+    ));
+    let prepared = launch::prepare(&inst, &account, &cfg, &progress, &log, false)?;
+    log.launcher(prepared.command_line());
+    drop(log);
     let mut child = launch::spawn_detached(prepared, &log_path)?;
     // Stay around briefly so an immediate failure (bad JVM argument, wrong Java) is reported
     // instead of the shortcut silently doing nothing.

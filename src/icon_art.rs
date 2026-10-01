@@ -456,18 +456,33 @@ pub fn png_bytes(img: &Rgba) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Sizes in an .ico. Windows picks the nearest one for each place it shows the icon, and
+/// shrinking the 256 one itself would blur the pixel art.
+const ICO_SIZES: [u32; 4] = [16, 32, 48, 256];
+
 #[cfg_attr(not(windows), allow(dead_code))] // used by the Windows shortcut code
-/// A Windows .ico holding one 256x256 PNG (supported since Windows Vista).
+/// A Windows .ico with the icon at each of `ICO_SIZES`, as PNGs (supported since Windows Vista).
 pub fn ico_bytes(key: &str) -> Result<Vec<u8>> {
-    let png = png_bytes(&render(key, 256)?)?;
-    let mut ico = Vec::with_capacity(22 + png.len());
-    ico.extend_from_slice(&[0, 0, 1, 0, 1, 0]); // reserved, type 1 = icon, 1 image
-    ico.extend_from_slice(&[0, 0, 0, 0]); // 256x256 (stored as 0), no palette, reserved
-    ico.extend_from_slice(&1u16.to_le_bytes()); // colour planes
-    ico.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
-    ico.extend_from_slice(&(png.len() as u32).to_le_bytes());
-    ico.extend_from_slice(&22u32.to_le_bytes()); // image data offset
-    ico.extend_from_slice(&png);
+    let pngs = ICO_SIZES
+        .iter()
+        .map(|&size| png_bytes(&render(key, size)?))
+        .collect::<Result<Vec<_>>>()?;
+    let mut ico = vec![0, 0, 1, 0]; // reserved, type 1 = icon
+    ico.extend_from_slice(&(pngs.len() as u16).to_le_bytes());
+    let mut offset = 6 + 16 * pngs.len();
+    for (size, png) in ICO_SIZES.iter().zip(&pngs) {
+        // Width and height; 256 is stored as 0. Then no palette, reserved.
+        let side = if *size == 256 { 0 } else { *size as u8 };
+        ico.extend_from_slice(&[side, side, 0, 0]);
+        ico.extend_from_slice(&1u16.to_le_bytes()); // colour planes
+        ico.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
+        ico.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&(offset as u32).to_le_bytes());
+        offset += png.len();
+    }
+    for png in &pngs {
+        ico.extend_from_slice(png);
+    }
     Ok(ico)
 }
 
@@ -544,14 +559,37 @@ mod tests {
     #[test]
     fn ico_layout() {
         let ico = ico_bytes("grass").unwrap();
-        assert_eq!(&ico[..6], &[0, 0, 1, 0, 1, 0]);
-        let len = u32::from_le_bytes(ico[14..18].try_into().unwrap()) as usize;
-        assert_eq!(ico.len(), 22 + len);
-        assert_eq!(&ico[22..26], b"\x89PNG");
-        let img = decode_png(&ico[22..]).unwrap();
-        assert_eq!((img.width, img.height), (256, 256));
+        assert_eq!(&ico[..6], &[0, 0, 1, 0, 4, 0]);
+        let mut end = 6 + 16 * 4;
+        let mut images = Vec::new();
+        for (i, size) in ICO_SIZES.iter().enumerate() {
+            let entry = &ico[6 + 16 * i..6 + 16 * (i + 1)];
+            let len = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
+            let at = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
+            assert_eq!(at, end, "images follow each other");
+            let img = decode_png(&ico[at..at + len]).unwrap();
+            assert_eq!((img.width, img.height), (*size, *size));
+            images.push(img);
+            end = at + len;
+        }
+        assert_eq!(ico.len(), end);
+        let big = images.last().unwrap();
         // Nearest upscaling: each 16x16 source pixel becomes a 16x16 block.
-        assert_eq!(&img.pixels[..4], &img.pixels[15 * 4..16 * 4]);
+        assert_eq!(&big.pixels[..4], &big.pixels[15 * 4..16 * 4]);
+    }
+
+    /// The exe's icon (assets/txlauncher.ico, put in by build.rs) is the grass block drawn here.
+    /// After changing the art: cargo test -- --ignored write_app_icon
+    #[test]
+    fn app_icon_is_the_grass_block() {
+        let file = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/txlauncher.ico")).unwrap();
+        assert!(file == ico_bytes("grass").unwrap(), "assets/txlauncher.ico is out of date: cargo test -- --ignored write_app_icon");
+    }
+
+    #[test]
+    #[ignore]
+    fn write_app_icon() {
+        std::fs::write(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/txlauncher.ico"), ico_bytes("grass").unwrap()).unwrap();
     }
 
     #[test]
