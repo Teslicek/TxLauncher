@@ -1019,18 +1019,17 @@ fn log_view<'a>(
         .stroke(egui::Stroke::new(1.0, theme::BORDER))
         .inner_margin(4)
         .show(ui, |ui| {
-            // Solid bars take their own space beside the text instead of floating over it, and
-            // stay drawn while the mouse is elsewhere.
+            // Solid bars take their own space beside the text instead of floating over it. Solid
+            // bars ignore egui's opacities and draw the handle in the widget fill of its state,
+            // so the log sets fills that stand out from the dark log background.
             let mut scroll = egui::style::ScrollStyle::solid();
-            scroll.bar_width = 10.0;
-            scroll.foreground_color = true;
-            scroll.dormant_background_opacity = 0.1;
-            scroll.active_background_opacity = 0.15;
-            scroll.interact_background_opacity = 0.3;
-            scroll.dormant_handle_opacity = 0.4;
-            scroll.active_handle_opacity = 0.55;
-            scroll.interact_handle_opacity = 1.0;
+            scroll.bar_width = 8.0;
             ui.spacing_mut().scroll = scroll;
+            let visuals = ui.visuals_mut();
+            visuals.extreme_bg_color = theme::ALT_BASE;
+            visuals.widgets.inactive.bg_fill = Color32::from_rgb(90, 90, 90);
+            visuals.widgets.hovered.bg_fill = Color32::from_rgb(130, 130, 130);
+            visuals.widgets.active.bg_fill = theme::DIM_TEXT;
             let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
             let height = ui.available_height() - 36.0;
             let mut area = egui::ScrollArea::both()
