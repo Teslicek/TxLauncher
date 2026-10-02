@@ -60,8 +60,8 @@ pub enum Msg {
     AccountRefreshed(Account),
     /// A refreshed login was written into Prism Launcher's accounts (or Prism was open).
     PrismShared(Res<()>),
-    /// `refresh_logins` finished; the accounts it couldn't refresh: (name, reason).
-    LoginsRefreshed(Vec<(String, String)>),
+    /// `refresh_logins` finished; the accounts it couldn't refresh.
+    LoginsRefreshed(Vec<LoginFailure>),
     Search {
         generation: u64,
         result: Res<SearchResponse>,
@@ -198,6 +198,10 @@ pub struct App {
     config_unsaved: bool,
     /// A `refresh_logins` job is running.
     logins_refreshing: bool,
+    /// Accounts (uuids) refreshed this session, and those Microsoft refused this session; the
+    /// refused ones aren't tried again until the launcher restarts or they are signed in again.
+    logins_checked: HashSet<String>,
+    logins_refused: HashSet<String>,
     /// When `refresh_logins` runs next; hourly, like Prism.
     next_login_check: std::time::Instant,
 
@@ -271,6 +275,8 @@ impl App {
             unsaved_instances: HashSet::new(),
             config_unsaved: false,
             logins_refreshing: false,
+            logins_checked: HashSet::new(),
+            logins_refused: HashSet::new(),
             next_login_check: std::time::Instant::now() + LOGIN_CHECK,
             sessions: Vec::new(),
             log_visible: Arc::default(),
@@ -311,22 +317,35 @@ impl App {
         }
     }
 
-    /// Refreshes every Microsoft login with less than 12 hours left, like Prism does at start and
-    /// then every hour, so no login lapses. Accounts Prism also has are left to Prism while it
-    /// runs; their refreshed logins are taken from it instead. `skip` is the account a launch is
-    /// refreshing itself.
+    /// Refreshes Microsoft logins the way Prism does (AccountList::fillQueue and tryNext,
+    /// MinecraftAccount::shouldRefresh): every account once per session and then any with less
+    /// than 12 hours left, checked hourly; the default account first; one at a time, 20 seconds
+    /// apart, which keeps Mojang from rate-limiting; never an account a running game uses (that
+    /// breaks its session); not again this session once Microsoft refused it. Accounts Prism
+    /// also has are left to Prism while it runs; their refreshed logins are taken from it instead.
+    /// `skip` is the account a launch is refreshing itself.
     fn refresh_logins(&mut self, skip: Option<&str>) {
         if self.logins_refreshing {
             return;
         }
         self.take_newer_logins();
-        let stale: Vec<Account> = self
+        let playing: HashSet<&str> = self
+            .sessions
+            .iter()
+            .filter(|s| s.running)
+            .map(|s| s.account.as_str())
+            .collect();
+        let default = self.accounts.selected().map(|a| a.uuid.clone());
+        let mut stale: Vec<Account> = self
             .accounts
             .accounts
             .iter()
-            .filter(|a| a.should_refresh() && Some(a.uuid.as_str()) != skip)
+            .filter(|a| a.is_microsoft() && Some(a.uuid.as_str()) != skip)
+            .filter(|a| !playing.contains(a.name.as_str()) && !self.logins_refused.contains(&a.uuid))
+            .filter(|a| a.should_refresh() || !self.logins_checked.contains(&a.uuid))
             .cloned()
             .collect();
+        stale.sort_by_key(|a| Some(&a.uuid) != default.as_ref());
         let prism = crate::prism::accounts_file(&self.cfg);
         if stale.is_empty() && prism.is_none() {
             return;
@@ -354,16 +373,31 @@ impl App {
             };
             let prism_owned = match prism_owned {
                 Ok(list) => list,
-                Err(e) => return Msg::LoginsRefreshed(vec![("Prism Launcher".into(), format!("{e:#}"))]),
+                Err(e) => {
+                    return Msg::LoginsRefreshed(vec![LoginFailure {
+                        uuid: None,
+                        name: "Prism Launcher".into(),
+                        reason: format!("{e:#}"),
+                        temporary: true,
+                    }]);
+                }
             };
             let mut failed = Vec::new();
-            // One after another: they share Microsoft's and Mojang's rate limits.
-            for a in stale.into_iter().filter(|a| !prism_owned.iter().any(|p| p.uuid == a.uuid)) {
+            let queue: Vec<Account> = stale.into_iter().filter(|a| !prism_owned.iter().any(|p| p.uuid == a.uuid)).collect();
+            for (i, a) in queue.into_iter().enumerate() {
+                if i > 0 {
+                    std::thread::sleep(LOGIN_SPACING);
+                }
                 match accounts::refresh(&client_id, &a) {
                     Ok(fresh) => {
                         let _ = tx.send(Msg::AccountRefreshed(fresh));
                     }
-                    Err(e) => failed.push((a.name, crate::net::describe(&e))),
+                    Err(e) => failed.push(LoginFailure {
+                        uuid: Some(a.uuid),
+                        name: a.name,
+                        reason: crate::net::describe(&e),
+                        temporary: crate::net::is_temporary(&e),
+                    }),
                 }
             }
             Msg::LoginsRefreshed(failed)
@@ -835,6 +869,9 @@ impl App {
                 match r {
                     Ok(acc) => {
                         self.toast(format!("Logged in as {}", acc.name), false);
+                        // Signed in again: a login refused earlier this session is fine now.
+                        self.logins_refused.remove(&acc.uuid);
+                        self.logins_checked.insert(acc.uuid.clone());
                         self.accounts.upsert(acc);
                         self.save_accounts();
                     }
@@ -843,6 +880,7 @@ impl App {
             }
             // An account removed while its refresh was running stays removed.
             Msg::AccountRefreshed(acc) => {
+                self.logins_checked.insert(acc.uuid.clone());
                 if let Some(existing) = self.accounts.accounts.iter_mut().find(|a| a.uuid == acc.uuid) {
                     *existing = acc.clone();
                     self.save_accounts();
@@ -867,10 +905,19 @@ impl App {
                 self.logins_refreshing = false;
                 // One line per reason, naming every account it applies to.
                 let mut by_reason: Vec<(String, Vec<String>)> = Vec::new();
-                for (name, reason) in failed {
+                for f in failed {
+                    let reason = match f.temporary {
+                        true => format!("{}. It's tried again at the next hourly check.", f.reason),
+                        false => {
+                            if let Some(uuid) = f.uuid {
+                                self.logins_refused.insert(uuid);
+                            }
+                            f.reason
+                        }
+                    };
                     match by_reason.iter_mut().find(|(r, _)| *r == reason) {
-                        Some((_, names)) => names.push(name),
-                        None => by_reason.push((reason, vec![name])),
+                        Some((_, names)) => names.push(f.name),
+                        None => by_reason.push((reason, vec![f.name])),
                     }
                 }
                 for (reason, names) in by_reason {
@@ -1568,6 +1615,19 @@ fn instance_menu(ui: &mut egui::Ui, accounts: &[(Account, Option<egui::TextureId
 
 /// How often logins are checked for refreshing while the launcher is open.
 const LOGIN_CHECK: Duration = Duration::from_secs(3600);
+
+/// Wait between two login refreshes, like Prism (AccountList::authSucceeded/authFailed).
+const LOGIN_SPACING: Duration = Duration::from_secs(20);
+
+/// An account `refresh_logins` couldn't refresh.
+pub struct LoginFailure {
+    /// None when the failure isn't about one account (reading Prism's accounts).
+    uuid: Option<String>,
+    name: String,
+    reason: String,
+    /// A busy server or no connection: tried again later. Otherwise Microsoft refused it.
+    temporary: bool,
+}
 
 /// Called by the window for every frame: first `logic`, then `ui`.
 impl App {

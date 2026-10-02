@@ -320,6 +320,15 @@ pub fn get_json_cached<T: DeserializeOwned>(url: &str, cache: &Path) -> Result<T
     }
 }
 
+/// Whether a failed request may well work later: a busy server (429, 5xx) or no connection.
+pub fn is_temporary(e: &anyhow::Error) -> bool {
+    e.chain().filter_map(|c| c.downcast_ref::<HttpError>()).any(|http| match http.kind {
+        HttpErrorKind::Status(code) => code == 429 || code >= 500,
+        HttpErrorKind::Unreachable(_) | HttpErrorKind::Other(_) => true,
+        HttpErrorKind::Tls(_) => false,
+    })
+}
+
 /// Error text for the user. Network failures are reworded ("can't reach host") instead of
 /// showing HTTP internals; everything else is the normal context chain.
 pub fn describe(e: &anyhow::Error) -> String {
@@ -900,6 +909,16 @@ mod tests {
         .unwrap();
         assert_eq!(r.status, 200);
         assert!(r.text().contains("Rust"));
+    }
+
+    #[test]
+    fn temporary_failures() {
+        let http = |kind| anyhow::Error::from(HttpError { url: "https://api.minecraftservices.com/x".into(), kind });
+        assert!(is_temporary(&http(HttpErrorKind::Status(429)).context("Minecraft login failed")));
+        assert!(is_temporary(&http(HttpErrorKind::Status(503))));
+        assert!(is_temporary(&http(HttpErrorKind::Unreachable("x".into()))));
+        assert!(!is_temporary(&http(HttpErrorKind::Status(401))));
+        assert!(!is_temporary(&anyhow::anyhow!("Microsoft no longer accepts the saved login")));
     }
 
     #[test]
