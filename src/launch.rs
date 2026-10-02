@@ -812,14 +812,22 @@ fn plain_log_config(path: &Path) -> Option<PathBuf> {
     Some(plain)
 }
 
-/// Starts the game, streams its output into `log`, and resolves when it exits.
-pub fn run(prepared: Prepared, log: Arc<LogBuffer>, on_start: impl FnOnce(u32)) -> Result<Exit> {
-    log.launcher(prepared.command_line());
+/// The game process without its output wiring. The OBS Vulkan layer is registered as an
+/// implicit layer and would otherwise sit in every present call.
+fn game_command(prepared: &Prepared) -> std::process::Command {
     let mut cmd = std::process::Command::new(&prepared.java);
     cmd.args(&prepared.args)
         .current_dir(&prepared.game_dir)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
+        .env("DISABLE_VULKAN_OBS_CAPTURE", "1");
+    cmd
+}
+
+/// Starts the game, streams its output into `log`, and resolves when it exits.
+pub fn run(prepared: Prepared, log: Arc<LogBuffer>, on_start: impl FnOnce(u32)) -> Result<Exit> {
+    log.launcher(prepared.command_line());
+    let mut cmd = game_command(&prepared);
+    cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     java::no_window(&mut cmd);
     let mut child = cmd
@@ -908,12 +916,8 @@ pub fn spawn_detached(prepared: Prepared, log_file: &Path) -> Result<std::proces
         .open(log_file)
         .with_context(|| format!("opening {}", log_file.display()))?;
     let err = out.try_clone()?;
-    let mut cmd = std::process::Command::new(&prepared.java);
-    cmd.args(&prepared.args)
-        .current_dir(&prepared.game_dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(out)
-        .stderr(err);
+    let mut cmd = game_command(&prepared);
+    cmd.stdout(out).stderr(err);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
