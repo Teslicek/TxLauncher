@@ -1022,8 +1022,14 @@ fn log_view<'a>(
             // Solid bars take their own space beside the text instead of floating over it, and
             // stay drawn while the mouse is elsewhere.
             let mut scroll = egui::style::ScrollStyle::solid();
-            scroll.dormant_background_opacity = scroll.active_background_opacity;
-            scroll.dormant_handle_opacity = scroll.active_handle_opacity;
+            scroll.bar_width = 10.0;
+            scroll.foreground_color = true;
+            scroll.dormant_background_opacity = 0.15;
+            scroll.active_background_opacity = 0.2;
+            scroll.interact_background_opacity = 0.25;
+            scroll.dormant_handle_opacity = 0.7;
+            scroll.active_handle_opacity = 0.85;
+            scroll.interact_handle_opacity = 1.0;
             ui.spacing_mut().scroll = scroll;
             let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
             let height = ui.available_height() - 36.0;
