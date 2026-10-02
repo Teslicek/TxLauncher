@@ -1024,11 +1024,11 @@ fn log_view<'a>(
             let mut scroll = egui::style::ScrollStyle::solid();
             scroll.bar_width = 10.0;
             scroll.foreground_color = true;
-            scroll.dormant_background_opacity = 0.15;
-            scroll.active_background_opacity = 0.2;
-            scroll.interact_background_opacity = 0.25;
-            scroll.dormant_handle_opacity = 0.7;
-            scroll.active_handle_opacity = 0.85;
+            scroll.dormant_background_opacity = 0.1;
+            scroll.active_background_opacity = 0.15;
+            scroll.interact_background_opacity = 0.3;
+            scroll.dormant_handle_opacity = 0.4;
+            scroll.active_handle_opacity = 0.55;
             scroll.interact_handle_opacity = 1.0;
             ui.spacing_mut().scroll = scroll;
             let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
