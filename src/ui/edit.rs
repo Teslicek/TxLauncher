@@ -1019,11 +1019,18 @@ fn log_view<'a>(
         .stroke(egui::Stroke::new(1.0, theme::BORDER))
         .inner_margin(4)
         .show(ui, |ui| {
+            // Solid bars take their own space beside the text instead of floating over it, and
+            // stay drawn while the mouse is elsewhere.
+            let mut scroll = egui::style::ScrollStyle::solid();
+            scroll.dormant_background_opacity = scroll.active_background_opacity;
+            scroll.dormant_handle_opacity = scroll.active_handle_opacity;
+            ui.spacing_mut().scroll = scroll;
             let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
             let height = ui.available_height() - 36.0;
             let mut area = egui::ScrollArea::both()
                 .auto_shrink(false)
                 .max_height(height)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                 .stick_to_bottom(follow);
             if jump {
                 // The content's full height; the scroll area clamps it to the last screen.
