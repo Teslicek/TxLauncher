@@ -121,19 +121,20 @@ pub struct Prepared {
 /// token in, read from standard input, before it starts the game.
 const TOKEN_PLACEHOLDER: &str = "TXLAUNCHER-ACCESS-TOKEN";
 const TOKEN_HANDOFF_CLASS: &str = "txlauncher.TokenHandoff";
-/// Built from java/txlauncher/TokenHandoff.java with `javac --release 8`, so every game version's Java runs it.
-const TOKEN_HANDOFF_BYTES: &[u8] = include_bytes!("../assets/TokenHandoff.class");
+/// Built from java/txlauncher/TokenHandoff.java with `javac --release 8`, so every game version's Java
+/// runs it. A jar, not a folder: Java's startup cache refuses non-empty folders on the class path and
+/// then exits with code 1 when the game closes.
+const TOKEN_HANDOFF_JAR: &[u8] = include_bytes!("../assets/TokenHandoff.jar");
 
-/// Writes the token handoff class where the game's class path can reach it and returns that folder.
+/// Writes the token handoff jar where the game's class path can reach it and returns its path.
 fn write_token_handoff() -> Result<PathBuf> {
-    let root = paths::libraries().join("txlauncher-token-handoff");
-    let file = root.join("txlauncher").join("TokenHandoff.class");
-    if std::fs::read(&file).ok().as_deref() != Some(TOKEN_HANDOFF_BYTES) {
-        std::fs::create_dir_all(file.parent().expect("the handoff class has a parent folder"))
-            .with_context(|| format!("creating {}", root.display()))?;
-        std::fs::write(&file, TOKEN_HANDOFF_BYTES).with_context(|| format!("writing {}", file.display()))?;
+    let jar = paths::libraries().join("txlauncher").join("token-handoff.jar");
+    if std::fs::read(&jar).ok().as_deref() != Some(TOKEN_HANDOFF_JAR) {
+        std::fs::create_dir_all(jar.parent().expect("the handoff jar has a parent folder"))
+            .with_context(|| format!("creating the folder for {}", jar.display()))?;
+        std::fs::write(&jar, TOKEN_HANDOFF_JAR).with_context(|| format!("writing {}", jar.display()))?;
     }
-    Ok(root)
+    Ok(jar)
 }
 
 /// Starts the game and sends it the access token through standard input.
