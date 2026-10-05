@@ -111,8 +111,41 @@ pub struct Prepared {
     pub java: PathBuf,
     pub args: Vec<String>,
     pub game_dir: PathBuf,
-    /// Arguments with the access token blanked, for the log.
+    /// Arguments as the log shows them; they hold the token placeholder, never the token.
     pub display: String,
+    /// Sent to the game through standard input, so it is never in the command line.
+    token: String,
+}
+
+/// Stands in for the access token in the command line; `txlauncher.TokenHandoff` swaps the real
+/// token in, read from standard input, before it starts the game.
+const TOKEN_PLACEHOLDER: &str = "TXLAUNCHER-ACCESS-TOKEN";
+const TOKEN_HANDOFF_CLASS: &str = "txlauncher.TokenHandoff";
+/// Built from java/txlauncher/TokenHandoff.java with `javac --release 8`, so every game version's Java runs it.
+const TOKEN_HANDOFF_BYTES: &[u8] = include_bytes!("../assets/TokenHandoff.class");
+
+/// Writes the token handoff class where the game's class path can reach it and returns that folder.
+fn write_token_handoff() -> Result<PathBuf> {
+    let root = paths::libraries().join("txlauncher-token-handoff");
+    let file = root.join("txlauncher").join("TokenHandoff.class");
+    if std::fs::read(&file).ok().as_deref() != Some(TOKEN_HANDOFF_BYTES) {
+        std::fs::create_dir_all(file.parent().expect("the handoff class has a parent folder"))
+            .with_context(|| format!("creating {}", root.display()))?;
+        std::fs::write(&file, TOKEN_HANDOFF_BYTES).with_context(|| format!("writing {}", file.display()))?;
+    }
+    Ok(root)
+}
+
+/// Starts the game and sends it the access token through standard input.
+fn start_game(mut cmd: std::process::Command, prepared: &Prepared) -> Result<std::process::Child> {
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("starting {}", prepared.java.display()))?;
+    let mut stdin = child.stdin.take().expect("the game's standard input is piped");
+    stdin
+        .write_all(format!("{}\n", prepared.token).as_bytes())
+        .context("sending the access token to the game")?;
+    Ok(child)
 }
 
 impl Prepared {
@@ -325,8 +358,10 @@ pub fn prepare(
 
     // Argument substitution.
     let sep = util::classpath_separator();
+    let handoff = write_token_handoff()?;
     let cp = classpath
         .iter()
+        .chain(std::iter::once(&handoff))
         .map(|p| p.to_string_lossy())
         .collect::<Vec<_>>()
         .join(sep);
@@ -343,8 +378,8 @@ pub fn prepare(
         ("game_assets", game_assets.to_string_lossy().into()),
         ("assets_index_name", asset_ref.id.clone()),
         ("auth_uuid", account.uuid.clone()),
-        ("auth_access_token", token.clone()),
-        ("auth_session", format!("token:{token}:{}", account.uuid)),
+        ("auth_access_token", TOKEN_PLACEHOLDER.into()),
+        ("auth_session", format!("token:{TOKEN_PLACEHOLDER}:{}", account.uuid)),
         ("auth_xuid", "0".into()),
         ("clientid", "0".into()),
         ("user_type", account.user_type().into()),
@@ -470,19 +505,17 @@ pub fn prepare(
         Err(e) => log.push(format!("Startup cache not used: {e:#}"), Level::Warn),
     }
 
+    args.push(TOKEN_HANDOFF_CLASS.into());
     args.push(version.main_class.clone());
     args.extend(game_args);
 
+    if !token.is_empty() && token != "0" && args.iter().any(|a| a.contains(&token)) {
+        bail!("The access token ended up in the game's command line; the game was not started");
+    }
+
     let display = args
         .iter()
-        .map(|a| {
-            if !token.is_empty() && token != "0" && a.contains(&token) {
-                a.replace(&token, "<token>")
-            } else {
-                a.clone()
-            }
-        })
-        .map(|a| log_argument(&a))
+        .map(|a| log_argument(a))
         .collect::<Vec<_>>()
         .join(" ");
     steps.done("arguments");
@@ -493,6 +526,7 @@ pub fn prepare(
         args,
         game_dir,
         display,
+        token,
     })
 }
 
@@ -818,7 +852,7 @@ fn game_command(prepared: &Prepared) -> std::process::Command {
     let mut cmd = std::process::Command::new(&prepared.java);
     cmd.args(&prepared.args)
         .current_dir(&prepared.game_dir)
-        .stdin(std::process::Stdio::null())
+        .stdin(std::process::Stdio::piped())
         .env("DISABLE_VULKAN_OBS_CAPTURE", "1");
     cmd
 }
@@ -830,9 +864,7 @@ pub fn run(prepared: Prepared, log: Arc<LogBuffer>, on_start: impl FnOnce(u32)) 
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     java::no_window(&mut cmd);
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("starting {}", prepared.java.display()))?;
+    let mut child = start_game(cmd, &prepared)?;
     on_start(child.id());
 
     let out = child.stdout.take().unwrap();
@@ -923,8 +955,7 @@ pub fn spawn_detached(prepared: Prepared, log_file: &Path) -> Result<std::proces
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    cmd.spawn()
-        .with_context(|| format!("starting {}", prepared.java.display()))
+    start_game(cmd, &prepared)
 }
 
 pub fn kill(pid: u32) {
