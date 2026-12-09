@@ -191,7 +191,7 @@ pub fn start_device_login(client_id: &str) -> Result<DeviceCode> {
         bail!("No Microsoft client ID set. Add one under Settings first.");
     }
     let resp = net::send(
-        true,
+        net::Method::Post,
         MS_DEVICE_URL,
         None,
         Body::Form(vec![
@@ -231,7 +231,7 @@ pub fn finish_device_login(client_id: &str, code: &DeviceCode) -> Result<Account
             bail!("The login code expired. Try again.");
         }
         let resp = net::send(
-            true,
+            net::Method::Post,
             MS_TOKEN_URL,
             None,
             Body::Form(vec![
@@ -267,7 +267,7 @@ pub fn refresh(client_id: &str, account: &Account) -> Result<Account> {
         bail!("The Microsoft client ID in Settings > Accounts is missing or wrong. {e}");
     }
     let resp = net::send(
-        true,
+        net::Method::Post,
         MS_TOKEN_URL,
         None,
         Body::Form(vec![
@@ -277,6 +277,11 @@ pub fn refresh(client_id: &str, account: &Account) -> Result<Account> {
             ("scope", SCOPE.to_string()),
         ]),
     )?;
+    // A busy or failing Microsoft says nothing about the login: kept as an HTTP error, so it
+    // counts as temporary (`net::is_temporary`) and the login is tried again later.
+    if resp.status == 429 || resp.status >= 500 {
+        return Err(net::HttpError { url: MS_TOKEN_URL.into(), kind: net::HttpErrorKind::Status(resp.status) }.into());
+    }
     if !resp.is_success() {
         let desc = serde_json::from_slice::<MsError>(&resp.body)
             .map(|e| e.error_description)
@@ -336,7 +341,7 @@ fn minecraft_login(ms_access: String, ms_refresh: String) -> Result<Account> {
     .context("Xbox Live authentication failed")?;
 
     let resp = net::send(
-        true,
+        net::Method::Post,
         "https://xsts.auth.xboxlive.com/xsts/authorize",
         None,
         Body::Json(json!({
@@ -375,7 +380,7 @@ fn minecraft_login(ms_access: String, ms_refresh: String) -> Result<Account> {
     .context("Minecraft login failed. If this keeps happening, the client ID may not be approved for Minecraft.")?;
 
     let resp = net::send(
-        false,
+        net::Method::Get,
         "https://api.minecraftservices.com/minecraft/profile",
         Some(mc.access_token.clone()),
         Body::Empty,

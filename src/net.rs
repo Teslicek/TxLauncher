@@ -27,9 +27,29 @@ fn user_agent() -> String {
     format!("Teslicek/{}/{}", paths::APP_NAME, paths::APP_VERSION)
 }
 
+/// The HTTP method of a request.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Method {
+    Get,
+    Post,
+    Put,
+    Delete,
+}
+
+impl Method {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Method::Get => "GET",
+            Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Delete => "DELETE",
+        }
+    }
+}
+
 /// What the backends are asked to send.
 struct Request<'a> {
-    post: bool,
+    method: Method,
     url: &'a str,
     headers: Vec<(&'static str, String)>,
     body: &'a [u8],
@@ -222,7 +242,7 @@ impl Response {
     }
 }
 
-fn send_blocking(post: bool, url: &str, bearer: Option<&str>, body: Body) -> Result<Response> {
+fn send_blocking(method: Method, url: &str, bearer: Option<&str>, body: Body) -> Result<Response> {
     let mut headers = Vec::new();
     if let Some(t) = bearer {
         headers.push(("Authorization", format!("Bearer {t}")));
@@ -246,18 +266,19 @@ fn send_blocking(post: bool, url: &str, bearer: Option<&str>, body: Body) -> Res
         }
     };
     let req = Request {
-        post,
+        method,
         url,
         headers,
         body: &bytes,
     };
     // GETs are retried when a kept-alive connection turns out to be closed; the pool can hold
-    // several of those after a pause, so up to three tries. POSTs are sent once.
+    // several of those after a pause, so up to three tries. Anything that changes something is
+    // sent once.
     let mut tries = 0;
     let (status, reader) = loop {
         tries += 1;
         match backend::open(&req) {
-            Err(e) if !post && tries < 3 && e.stale => continue,
+            Err(e) if method == Method::Get && tries < 3 && e.stale => continue,
             Err(e) => return Err(HttpError::transport(url, e).into()),
             Ok(r) => break r,
         }
@@ -279,23 +300,23 @@ fn send_blocking(post: bool, url: &str, bearer: Option<&str>, body: Body) -> Res
 
 /// Sends a request on the blocking pool. Non-2xx replies are returned, not treated as errors.
 pub fn send(
-    post: bool,
+    method: Method,
     url: impl Into<String>,
     bearer: Option<String>,
     body: Body,
 ) -> Result<Response> {
     let url = url.into();
-    send_blocking(post, &url, bearer.as_deref(), body)
+    send_blocking(method, &url, bearer.as_deref(), body)
 }
 
 pub fn get_json<T: DeserializeOwned>(url: &str) -> Result<T> {
-    send(false, url, None, Body::Empty)?
+    send(Method::Get, url, None, Body::Empty)?
         .error_for_status()?
         .json()
 }
 
 pub fn post_json<T: DeserializeOwned>(url: &str, value: serde_json::Value) -> Result<T> {
-    send(true, url, None, Body::Json(value))?
+    send(Method::Post, url, None, Body::Json(value))?
         .error_for_status()?
         .json()
 }
@@ -303,7 +324,7 @@ pub fn post_json<T: DeserializeOwned>(url: &str, value: serde_json::Value) -> Re
 /// Fetch JSON, saving it to `cache`. Falls back to the cached copy when offline.
 pub fn get_json_cached<T: DeserializeOwned>(url: &str, cache: &Path) -> Result<T> {
     let fetched = (|| {
-        let resp = send(false, url, None, Body::Empty)?.error_for_status()?;
+        let resp = send(Method::Get, url, None, Body::Empty)?.error_for_status()?;
         let value: T = resp.json()?;
         if let Some(p) = cache.parent() {
             let _ = std::fs::create_dir_all(p);
@@ -566,7 +587,7 @@ fn try_download(d: &Dl) -> Result<()> {
     let tmp = PathBuf::from(tmp);
 
     let get = Request {
-        post: false,
+        method: Method::Get,
         url: &d.url,
         headers: Vec::new(),
         body: &[],
@@ -741,13 +762,13 @@ mod tests {
         let v: serde_json::Value = get_json(&format!("{base}/redirect")).unwrap();
         assert_eq!(v["a"], 1, "redirects are followed");
 
-        let r = send(false, format!("{base}/missing"), None, Body::Empty).unwrap();
+        let r = send(Method::Get, format!("{base}/missing"), None, Body::Empty).unwrap();
         assert_eq!((r.status, r.text().as_str()), (404, "nope"));
         let e = get_json::<serde_json::Value>(&format!("{base}/missing")).unwrap_err();
         assert!(describe(&e).contains("404"), "{}", describe(&e));
 
         let r = send(
-            true,
+            Method::Post,
             format!("{base}/echo"),
             Some("tok".into()),
             Body::Form(vec![("a", "x y".into()), ("b", "1&2".into())]),
@@ -763,7 +784,7 @@ mod tests {
         assert_eq!(v["type"], "application/json");
         assert_eq!(v["body"], r#"{"k":"v"}"#);
 
-        let r = send(false, format!("{base}/gzip"), None, Body::Empty).unwrap();
+        let r = send(Method::Get, format!("{base}/gzip"), None, Body::Empty).unwrap();
         assert_eq!(r.text(), "compressed text");
 
         let dir = std::env::temp_dir().join(format!("tx-net-{}", std::process::id()));
@@ -901,7 +922,7 @@ mod tests {
     #[ignore]
     fn real_https() {
         let r = send(
-            false,
+            Method::Get,
             "https://raw.githubusercontent.com/rust-lang/rust/master/README.md",
             None,
             Body::Empty,

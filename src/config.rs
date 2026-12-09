@@ -9,6 +9,8 @@ use crate::{paths, util};
 pub struct Config {
     /// Azure application (client) ID used for Microsoft login.
     pub msa_client_id: String,
+    /// Java for instances that don't pick their own; None uses Mojang's runtime for each version.
+    pub java_path: Option<PathBuf>,
     pub min_memory_mb: u32,
     pub max_memory_mb: u32,
     pub jvm_args: String,
@@ -46,6 +48,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             msa_client_id: String::new(),
+            java_path: None,
             min_memory_mb: 512,
             max_memory_mb: 4096,
             jvm_args: String::new(),

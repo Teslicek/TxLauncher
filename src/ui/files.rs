@@ -158,17 +158,31 @@ impl App {
                     .collect::<Vec<_>>(),
             )
         });
+        // Modpacks become instances of their own, whatever page they're dropped on.
+        let (modpacks, dropped): (Vec<PathBuf>, Vec<PathBuf>) = dropped
+            .into_iter()
+            .partition(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mrpack")));
+        for pack in modpacks {
+            self.import_modpack(pack);
+        }
+        // Bedrock's own files go to Bedrock from any page; on its page, everything does.
+        let bedrock_view = self.view == View::Bedrock;
+        let (to_bedrock, dropped): (Vec<PathBuf>, Vec<PathBuf>) = dropped
+            .into_iter()
+            .partition(|p| bedrock_view || crate::bedrock::is_bedrock_file(p));
+        self.import_bedrock(to_bedrock);
         let target_inst = match self.view {
             View::Instance => self
                 .selected
                 .as_deref()
                 .and_then(|id| self.instance(id))
                 .cloned(),
-            View::Settings(_) | View::AddInstance => None,
+            View::Settings(_) | View::AddInstance | View::Bedrock => None,
         };
         let page_kind = page_kind(self.edit.page);
         if hovering {
             let text = match (&target_inst, page_kind) {
+                _ if bedrock_view => "Drop .mcworld, .mcpack or .mcaddon files to add them to Minecraft Bedrock".to_string(),
                 (None, _) => "Select an instance to add files to it".to_string(),
                 (Some(i), Some(k)) => format!(
                     "Drop to add to {} of {}",
@@ -265,8 +279,6 @@ pub fn page(app: &mut App, ui: &mut egui::Ui, inst: &Instance, kind: Kind) {
         .collect();
     let worlds = kind == Kind::Worlds;
     let mut action = None;
-    // A pack's check box was clicked: (its path, on or off).
-    let mut toggle = None;
 
     egui::SidePanel::right("file_buttons")
         .exact_width(170.0)
@@ -306,77 +318,17 @@ pub fn page(app: &mut App, ui: &mut egui::Ui, inst: &Instance, kind: Kind) {
             );
         });
 
-    egui::CentralPanel::default()
+    let events = egui::CentralPanel::default()
         .frame(egui::Frame::new())
         .show_inside(ui, |ui| {
             let edit = &mut app.edit;
-            ui.horizontal(|ui| {
-                ui.label("Filter:");
-                ui.add(
-                    theme::text_field(&mut edit.files_filter).desired_width(f32::INFINITY),
-                );
-            });
-            let filter = edit.files_filter.to_lowercase();
-            let shown: Vec<&packs::Entry> = list
-                .iter()
-                .filter(|e| {
-                    filter.is_empty()
-                        || e.name.to_lowercase().contains(&filter)
-                        || e.file_name.to_lowercase().contains(&filter)
-                        || e.description.to_lowercase().contains(&filter)
-                })
-                .collect();
-            let icons = &mut app.mod_icons;
-            egui::Frame::new()
-                .fill(theme::BASE)
-                .stroke(egui::Stroke::new(1.0, theme::BORDER))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    if list.is_empty() {
-                        ui.add_space(8.0);
-                        let what = kind.label().to_lowercase();
-                        ui.label(
-                            RichText::new(format!(
-                                "  No {what} yet. Use \"Add file...\" or drop files here."
-                            ))
-                            .color(theme::DIM_TEXT),
-                        );
-                    }
-                    egui::ScrollArea::vertical().auto_shrink(false).show_rows(
-                        ui,
-                        ROW,
-                        shown.len(),
-                        |ui, range| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            for e in &shown[range] {
-                                let sel = edit.selected_files.contains(&e.path);
-                                let resp = row(ui, icons, e, sel, !worlds);
-                                if resp.clicked() {
-                                    let on_box = !worlds
-                                        && resp
-                                            .interact_pointer_pos()
-                                            .is_some_and(|p| p.x < resp.rect.left() + 28.0);
-                                    if on_box {
-                                        toggle = Some((e.path.clone(), !e.enabled));
-                                    } else if ui.input(|i| i.modifiers.command) {
-                                        if !edit.selected_files.remove(&e.path) {
-                                            edit.selected_files.insert(e.path.clone());
-                                        }
-                                    } else {
-                                        edit.selected_files.clear();
-                                        edit.selected_files.insert(e.path.clone());
-                                    }
-                                }
-                                if dialogs::double_clicked(ui, &resp) && worlds {
-                                    action = Some("open1");
-                                    edit.selected_files.clear();
-                                    edit.selected_files.insert(e.path.clone());
-                                }
-                            }
-                        },
-                    );
-                });
-        });
+            file_list(ui, &mut app.mod_icons, &list, &mut edit.files_filter, &mut edit.selected_files, kind.label(), !worlds)
+        })
+        .inner;
+    if events.opened && worlds {
+        action = Some("open1");
+    }
+    let toggle = events.toggle;
 
     if let Some((path, on)) = toggle {
         set_enabled(app, &path, on);
@@ -402,8 +354,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui, inst: &Instance, kind: Kind) {
         }
         Some("remove") if worlds => {
             app.dialog = Some(dialogs::Dialog::DeleteFiles {
-                inst: inst.id.clone(),
-                kind,
+                of: dialogs::FilesOf::Instance(inst.id.clone(), kind),
                 entries: now_selected,
             });
         }
@@ -431,6 +382,87 @@ pub fn page(app: &mut App, ui: &mut egui::Ui, inst: &Instance, kind: Kind) {
         Some("refresh") => app.refresh_packs(inst, kind),
         _ => {}
     }
+}
+
+/// What was done in a `file_list` this frame.
+pub struct ListEvents {
+    /// A check box was clicked: (the item's path, on or off).
+    pub toggle: Option<(PathBuf, bool)>,
+    /// An item was double-clicked; it's the only one selected now.
+    pub opened: bool,
+}
+
+/// A filter box above a list of worlds or packs; clicks select, Ctrl+clicks add to the selection.
+/// `what` names the items ("Worlds") for the empty list's hint. `checkbox` shows the on/off boxes.
+pub fn file_list(
+    ui: &mut egui::Ui,
+    icons: &mut IconTextures,
+    list: &[packs::Entry],
+    filter: &mut String,
+    selected: &mut HashSet<PathBuf>,
+    what: &str,
+    checkbox: bool,
+) -> ListEvents {
+    let mut events = ListEvents {
+        toggle: None,
+        opened: false,
+    };
+    ui.horizontal(|ui| {
+        ui.label("Filter:");
+        ui.add(theme::text_field(filter).desired_width(f32::INFINITY));
+    });
+    let needle = filter.to_lowercase();
+    let shown: Vec<&packs::Entry> = list
+        .iter()
+        .filter(|e| {
+            needle.is_empty()
+                || e.name.to_lowercase().contains(&needle)
+                || e.file_name.to_lowercase().contains(&needle)
+                || e.description.to_lowercase().contains(&needle)
+        })
+        .collect();
+    egui::Frame::new()
+        .fill(theme::BASE)
+        .stroke(egui::Stroke::new(1.0, theme::BORDER))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if list.is_empty() {
+                ui.add_space(8.0);
+                let what = what.to_lowercase();
+                ui.label(
+                    RichText::new(format!("  No {what} yet. Use \"Add file...\" or drop files here."))
+                        .color(theme::DIM_TEXT),
+                );
+            }
+            egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, ROW, shown.len(), |ui, range| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for e in &shown[range] {
+                    let resp = row(ui, icons, e, selected.contains(&e.path), checkbox);
+                    if resp.clicked() {
+                        let on_box = checkbox
+                            && resp
+                                .interact_pointer_pos()
+                                .is_some_and(|p| p.x < resp.rect.left() + 28.0);
+                        if on_box {
+                            events.toggle = Some((e.path.clone(), !e.enabled));
+                        } else if ui.input(|i| i.modifiers.command) {
+                            if !selected.remove(&e.path) {
+                                selected.insert(e.path.clone());
+                            }
+                        } else {
+                            selected.clear();
+                            selected.insert(e.path.clone());
+                        }
+                    }
+                    if dialogs::double_clicked(ui, &resp) {
+                        events.opened = true;
+                        selected.clear();
+                        selected.insert(e.path.clone());
+                    }
+                }
+            });
+        });
+    events
 }
 
 /// Turns a pack on or off; a selected one stays selected under its new name.

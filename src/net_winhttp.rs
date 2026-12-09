@@ -150,7 +150,7 @@ pub fn open(req: &Request) -> Result<(u16, Body), TransportError> {
         return Err(last_error());
     }
     let connect = Handle(connect);
-    let verb = wide(if req.post { "POST" } else { "GET" });
+    let verb = wide(req.method.as_str());
     let path = wide(&url.path);
     let flags = if url.secure { WINHTTP_FLAG_SECURE } else { 0 };
     let request = unsafe {

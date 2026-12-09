@@ -194,6 +194,31 @@ impl<R: Read + Seek> Zip<R> {
         Ok(total)
     }
 
+    /// Extracts the files under `prefix` (a folder in the zip, ending in '/') into `dest`, keeping
+    /// their paths below it. A path that would leave `dest` is an error. Returns how many files.
+    pub fn extract_dir(&mut self, prefix: &str, dest: &Path) -> Result<usize> {
+        let mut count = 0;
+        for i in 0..self.entries.len() {
+            let e = &self.entries[i];
+            let Some(rel) = e.name.strip_prefix(prefix) else {
+                continue;
+            };
+            if rel.is_empty() || e.is_dir() {
+                continue;
+            }
+            let safe = safe_relative(rel).with_context(|| format!("{} would be written outside the folder", e.name))?;
+            let out = dest.join(safe);
+            if let Some(p) = out.parent() {
+                std::fs::create_dir_all(p).with_context(|| format!("creating {}", p.display()))?;
+            }
+            let mut f = std::io::BufWriter::new(File::create(&out).with_context(|| format!("creating {}", out.display()))?);
+            self.extract(i, &mut f, 4 << 30)?;
+            f.flush()?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
     /// Entry contents, or None when there's no such entry.
     pub fn read(&mut self, name: &str, limit: u64) -> Result<Option<Vec<u8>>> {
         let Some(i) = self.index_of(name) else {
@@ -221,7 +246,8 @@ pub fn stored_copy(src: &Path, dst: &Path, edit: impl Fn(&str, Vec<u8>) -> Optio
     // 1980-01-01 00:00, the earliest DOS date; the times aren't used.
     let (time, date) = (0u16, 0x21u16);
     for i in 0..zip.entries.len() {
-        let mut data = Vec::with_capacity(zip.entries[i].size as usize);
+        // The size is what the zip claims; a damaged one mustn't make this allocate gigabytes.
+        let mut data = Vec::with_capacity(zip.entries[i].size.min(64 << 20) as usize);
         zip.extract(i, &mut data, u32::MAX as u64)?;
         let e = &zip.entries[i];
         let Some(data) = edit(&e.name, data) else {
@@ -273,6 +299,47 @@ pub fn stored_copy(src: &Path, dst: &Path, edit: impl Fn(&str, Vec<u8>) -> Optio
     out.write_all(&[0u8; 2])?;
     out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     Ok(())
+}
+
+/// A zip with these files, uncompressed; for tests that need one.
+#[cfg(test)]
+pub fn stored_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let (mut out, mut central) = (Vec::new(), Vec::new());
+    for (name, data) in files {
+        let mut crc = flate2::Crc::new();
+        crc.update(data);
+        let offset = out.len() as u32;
+        let fields = |b: &mut Vec<u8>| {
+            b.extend([0u8; 6]); // flags, method (stored), time
+            b.extend(0x21u16.to_le_bytes()); // date
+            b.extend(crc.sum().to_le_bytes());
+            b.extend((data.len() as u32).to_le_bytes());
+            b.extend((data.len() as u32).to_le_bytes());
+            b.extend((name.len() as u16).to_le_bytes());
+            b.extend([0u8; 2]);
+        };
+        out.extend(0x0403_4b50u32.to_le_bytes());
+        out.extend(10u16.to_le_bytes());
+        fields(&mut out);
+        out.extend(name.as_bytes());
+        out.extend(*data);
+        central.extend(0x0201_4b50u32.to_le_bytes());
+        central.extend([10, 0, 10, 0]);
+        fields(&mut central);
+        central.extend([0u8; 10]);
+        central.extend(offset.to_le_bytes());
+        central.extend(name.as_bytes());
+    }
+    let at = out.len() as u32;
+    out.extend(&central);
+    out.extend(0x0605_4b50u32.to_le_bytes());
+    out.extend([0u8; 4]);
+    out.extend((files.len() as u16).to_le_bytes());
+    out.extend((files.len() as u16).to_le_bytes());
+    out.extend((central.len() as u32).to_le_bytes());
+    out.extend(at.to_le_bytes());
+    out.extend([0u8; 2]);
+    out
 }
 
 #[cfg(test)]

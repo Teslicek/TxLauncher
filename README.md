@@ -17,13 +17,17 @@ The access token is never on the game's command line, so it never ends up in Jav
 
 Repeat launches don't touch the network (apart from refreshing an expired Microsoft token): version JSONs are reused from disk and existing files are checked by size. "Repair and play" re-hashes everything.
 
+## Download
+
+Get `txlauncher.exe` from [Releases](https://github.com/Teslicek/TxLauncher/releases) and put it in a folder of its own. The launcher is portable: instances, Java, accounts and caches are all kept in the folder the exe is in, so moving or deleting that folder moves or removes everything.
+
 ## Building
 
 ```
 cargo build --release
 ```
 
-The exe ends up in `target/release/txlauncher.exe`. Data goes to `%APPDATA%\TxLauncher`, or next to the exe if a `portable.txt` file is there, or to `LAUNCHER_HOME` if that variable is set.
+The exe ends up in `target/release/txlauncher.exe`.
 
 ## Microsoft login
 

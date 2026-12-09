@@ -174,10 +174,10 @@ fn candidates() -> Vec<PathBuf> {
 /// Microsoft register their home folder there, which finds installs in non-standard folders.
 #[cfg(windows)]
 mod registry {
+    use crate::registry::{Key, open};
     use std::path::PathBuf;
     use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
-        RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
     };
 
     /// Vendor keys under SOFTWARE, and the value holding the install folder.
@@ -196,83 +196,17 @@ mod registry {
         (r"SOFTWARE\BellSoft\Liberica", "InstallationPath"),
     ];
 
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(Some(0)).collect()
-    }
-
-    struct Key(HKEY);
-
-    impl Drop for Key {
-        fn drop(&mut self) {
-            unsafe { RegCloseKey(self.0) };
-        }
-    }
-
-    fn open(root: HKEY, path: &str, view: u32) -> Option<Key> {
-        let mut key: HKEY = std::ptr::null_mut();
-        let path = wide(path);
-        let ok = unsafe { RegOpenKeyExW(root, path.as_ptr(), 0, KEY_READ | view, &mut key) } == 0;
-        ok.then_some(Key(key))
-    }
-
-    fn subkeys(key: &Key) -> Vec<String> {
-        let mut names = Vec::new();
-        for index in 0.. {
-            let mut buf = [0u16; 256];
-            let mut len = buf.len() as u32;
-            let status = unsafe {
-                RegEnumKeyExW(
-                    key.0,
-                    index,
-                    buf.as_mut_ptr(),
-                    &mut len,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            };
-            if status != 0 {
-                break;
-            }
-            names.push(String::from_utf16_lossy(&buf[..len as usize]));
-        }
-        names
-    }
-
-    fn string_value(key: &Key, value: &str) -> Option<String> {
-        let name = wide(value);
-        let mut buf = [0u16; 1024];
-        let mut size = std::mem::size_of_val(&buf) as u32;
-        let status = unsafe {
-            RegGetValueW(
-                key.0,
-                std::ptr::null(),
-                name.as_ptr(),
-                RRF_RT_REG_SZ,
-                std::ptr::null_mut(),
-                buf.as_mut_ptr().cast(),
-                &mut size,
-            )
-        };
-        if status != 0 {
-            return None;
-        }
-        let chars = (size as usize / 2).saturating_sub(1); // size includes the trailing NUL
-        Some(String::from_utf16_lossy(&buf[..chars]))
-    }
-
     /// Looks for `value` on the key and on its children up to two levels down
     /// (e.g. `Eclipse Adoptium\JDK\21.0.5.11\hotspot\MSI\Path`).
     fn collect(key: &Key, value: &str, depth: u32, out: &mut Vec<PathBuf>) {
-        if let Some(path) = string_value(key, value).filter(|p| !p.trim().is_empty()) {
+        if let Some(path) = key.string_value(value).filter(|p| !p.trim().is_empty()) {
             out.push(PathBuf::from(path.trim()));
         }
         if depth == 0 {
             return;
         }
-        for name in subkeys(key) {
-            let Some(child) = open(key.0, &name, 0) else {
+        for name in key.subkeys() {
+            let Some(child) = key.open_child(&name) else {
                 continue;
             };
             collect(&child, value, depth - 1, out);

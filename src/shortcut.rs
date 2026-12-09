@@ -65,7 +65,17 @@ pub fn windows_quote(arg: &str) -> String {
 #[cfg_attr(not(windows), allow(dead_code))] // used by the Windows shortcut code
 /// PowerShell script that writes the .lnk file and prints its path.
 pub fn powershell_script(inst: &Instance, account: Option<&str>, exe: &Path, icon: &Path) -> String {
-    let lit = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    // PowerShell ends a '...' string at typographic single quotes too; each is doubled to stay text.
+    let lit = |s: &str| {
+        let quoted: String = s
+            .chars()
+            .flat_map(|c| match c {
+                '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => vec![c, c],
+                _ => vec![c],
+            })
+            .collect();
+        format!("'{quoted}'")
+    };
     let args: Vec<String> = arguments(inst, account)
         .iter()
         .map(|a| windows_quote(a))
@@ -224,6 +234,9 @@ mod tests {
         assert!(s.contains("$s.Arguments='--launch \"Tom''s PvP (1.8)\" --account \"Alt User\"'"));
         assert!(s.contains("GetFolderPath('Desktop')"));
         assert_eq!(s.matches("$s.Save()").count(), 1);
+        // A typographic quote from a modpack's name stays inside the literal.
+        let s = powershell_script(&inst("x\u{2019};calc;\u{2019}"), None, Path::new("C:\\t.exe"), Path::new("C:\\i.ico"));
+        assert!(s.contains("$s.Description='Launch x\u{2019}\u{2019};calc;\u{2019}\u{2019} with"));
     }
 
     #[test]

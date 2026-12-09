@@ -11,6 +11,17 @@ pub const MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_m
 pub const LIBRARIES_URL: &str = "https://libraries.minecraft.net/";
 pub const RESOURCES_URL: &str = "https://resources.download.minecraft.net/";
 
+const VULNERABLE_FREETYPE: &str = "org.lwjgl:lwjgl-freetype:3.3.3:";
+const PATCHED_FREETYPE_VERSION: &str = "3.4.1-mojang-2.15.0.3";
+const PATCHED_FREETYPE_NATIVES: [(&str, &str, u64); 6] = [
+    ("natives-linux", "0a6df23d807a883883eda82941b7d0dc31813259", 1423205),
+    ("natives-macos", "5491169c04d6fd9088d7c0e1efa58820ad26d303", 1225021),
+    ("natives-macos-arm64", "8f1c52741cbb1ba5f5a9af7ec122dea7e3f68946", 1125234),
+    ("natives-windows", "c9d78fd1df6e7ff7eff4db0126786755a6a19cd9", 1190827),
+    ("natives-windows-arm64", "c97ff519f79011208e5fb8be9bed7743d3b6da51", 1043882),
+    ("natives-windows-x86", "cae34fec6b4622218af1e3b14af90fef58df3013", 1000778),
+];
+
 #[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct VersionManifest {
     pub latest: Latest,
@@ -367,25 +378,58 @@ pub fn version_json_path(id: &str) -> PathBuf {
     paths::versions().join(id).join(format!("{id}.json"))
 }
 
-/// Vanilla version JSON. A copy on disk is used as-is, so repeat launches skip the network.
+/// Vanilla version JSON. The copy on disk is used while its SHA-1 matches the manifest, so a
+/// version Mojang re-issues is downloaded again; without the manifest the copy is used as-is.
 pub fn vanilla_version(id: &str, refresh: bool) -> Result<VersionJson> {
     let path = version_json_path(id);
-    if !refresh
+    let entry = match manifest() {
+        Ok(manifest) => manifest.versions.into_iter().find(|v| v.id == id),
+        Err(_) if !refresh && path.exists() => None,
+        Err(e) => return Err(e),
+    };
+    let current = !refresh
         && path.exists()
-        && let Ok(v) = util::read_json(&path)
-    {
-        return Ok(v);
+        && entry
+            .as_ref()
+            .and_then(|e| e.sha1.as_deref())
+            .is_none_or(|sha1| util::sha1_file(&path).is_ok_and(|h| h.eq_ignore_ascii_case(sha1)));
+    if !current {
+        let entry = entry
+            .with_context(|| format!("Minecraft version {id} not found in the manifest"))?;
+        let dl = net::Dl::new(&entry.url, path.clone(), entry.sha1.clone(), None);
+        let _ = std::fs::remove_file(&path);
+        net::download_one(&dl)?;
     }
-    let manifest = manifest()?;
-    let entry = manifest
-        .versions
-        .iter()
-        .find(|v| v.id == id)
-        .with_context(|| format!("Minecraft version {id} not found in the manifest"))?;
-    let dl = net::Dl::new(&entry.url, path.clone(), entry.sha1.clone(), None);
-    let _ = std::fs::remove_file(&path);
-    net::download_one(&dl)?;
-    util::read_json(&path)
+    let mut version = util::read_json(&path)?;
+    patch_freetype(&mut version);
+    Ok(version)
+}
+
+fn patch_freetype(version: &mut VersionJson) {
+    for library in &mut version.libraries {
+        let Some(classifier) = library.name.strip_prefix(VULNERABLE_FREETYPE) else {
+            continue;
+        };
+        let Some(&(classifier, sha1, size)) = PATCHED_FREETYPE_NATIVES
+            .iter()
+            .find(|(patched, _, _)| *patched == classifier)
+        else {
+            continue;
+        };
+        let path = format!(
+            "org/lwjgl/lwjgl-freetype/{PATCHED_FREETYPE_VERSION}/lwjgl-freetype-{PATCHED_FREETYPE_VERSION}-{classifier}.jar"
+        );
+        library.name = format!("org.lwjgl:lwjgl-freetype:{PATCHED_FREETYPE_VERSION}:{classifier}");
+        library.downloads = Some(LibraryDownloads {
+            artifact: Some(Artifact {
+                url: format!("{LIBRARIES_URL}{path}"),
+                path: Some(path),
+                sha1: Some(sha1.to_string()),
+                size: Some(size),
+            }),
+            classifiers: None,
+        });
+    }
 }
 
 /// Applies a loader profile (`child`, which has `inheritsFrom`) on top of the vanilla version.
@@ -462,5 +506,41 @@ mod tests {
         .unwrap();
         assert_eq!(a.game.len(), 3);
         assert_eq!(a.jvm.len(), 3);
+    }
+
+    #[test]
+    fn swaps_vulnerable_freetype_natives() {
+        let mut version: VersionJson = serde_json::from_str(
+            r#"{"id":"1.21.11","libraries":[
+                {"name":"org.lwjgl:lwjgl-freetype:3.3.3","downloads":{"artifact":{"path":"org/lwjgl/lwjgl-freetype/3.3.3/lwjgl-freetype-3.3.3.jar","url":"https://libraries.minecraft.net/org/lwjgl/lwjgl-freetype/3.3.3/lwjgl-freetype-3.3.3.jar","sha1":"bindings","size":1}}},
+                {"name":"org.lwjgl:lwjgl-freetype:3.3.3:natives-windows","downloads":{"artifact":{"path":"org/lwjgl/lwjgl-freetype/3.3.3/lwjgl-freetype-3.3.3-natives-windows.jar","url":"https://libraries.minecraft.net/org/lwjgl/lwjgl-freetype/3.3.3/lwjgl-freetype-3.3.3-natives-windows.jar","sha1":"old","size":2}},"rules":[{"action":"allow","os":{"name":"windows"}}]},
+                {"name":"org.lwjgl:lwjgl-freetype:3.3.3:natives-macos-patch","downloads":{"artifact":{"path":"p","url":"u","sha1":"mac","size":3}}},
+                {"name":"org.lwjgl:lwjgl-freetype:3.4.3:natives-windows","downloads":{"artifact":{"path":"q","url":"v","sha1":"new","size":4}}}
+            ]}"#,
+        )
+        .unwrap();
+        patch_freetype(&mut version);
+        let names: Vec<&str> = version.libraries.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "org.lwjgl:lwjgl-freetype:3.3.3",
+                "org.lwjgl:lwjgl-freetype:3.4.1-mojang-2.15.0.3:natives-windows",
+                "org.lwjgl:lwjgl-freetype:3.3.3:natives-macos-patch",
+                "org.lwjgl:lwjgl-freetype:3.4.3:natives-windows",
+            ]
+        );
+        let natives = version.libraries[1].artifact().unwrap();
+        assert_eq!(
+            natives.url,
+            "https://libraries.minecraft.net/org/lwjgl/lwjgl-freetype/3.4.1-mojang-2.15.0.3/lwjgl-freetype-3.4.1-mojang-2.15.0.3-natives-windows.jar"
+        );
+        assert_eq!(natives.sha1.as_deref(), Some("c9d78fd1df6e7ff7eff4db0126786755a6a19cd9"));
+        assert_eq!(natives.size, Some(1190827));
+        assert!(version.libraries[1].rules.is_some());
+        assert_eq!(
+            version.libraries[0].artifact().unwrap().sha1.as_deref(),
+            Some("bindings")
+        );
     }
 }

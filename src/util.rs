@@ -140,7 +140,9 @@ pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Folder name safe for Windows.
+/// Folder name safe for Windows. Windows drops trailing dots and spaces from a path's last part,
+/// so ". ." would name the parent folder itself; those are cut here. Device names (CON, NUL.txt,
+/// ...) get a leading "_" so they name a folder.
 pub fn sanitize_name(name: &str) -> String {
     let s: String = name
         .chars()
@@ -152,8 +154,17 @@ pub fn sanitize_name(name: &str) -> String {
             }
         })
         .collect();
-    let s = s.trim().trim_end_matches('.').to_string();
-    if s.is_empty() { "instance".into() } else { s }
+    let s = s.trim_start().trim_end_matches(['.', ' ']).to_string();
+    if s.is_empty() {
+        return "instance".into();
+    }
+    let stem = s.split('.').next().unwrap_or(&s).trim_end().to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0');
+    if device { format!("_{s}") } else { s }
 }
 
 /// Turns a mod or pack file on or off, the way launchers do it: off adds ".disabled" to its name.
@@ -353,6 +364,20 @@ mod tests {
         assert_eq!(base64_decode("aGVsbG8=").unwrap(), b"hello");
         assert_eq!(base64_decode("eyJhIjoxfQ==").unwrap(), br#"{"a":1}"#);
         assert!(base64_decode("a$b").is_none());
+    }
+
+    #[test]
+    fn names_never_point_at_another_folder() {
+        assert_eq!(sanitize_name("My Pack 1.21"), "My Pack 1.21");
+        assert_eq!(sanitize_name(". ."), "instance");
+        assert_eq!(sanitize_name(".. ."), "instance");
+        assert_eq!(sanitize_name("a . "), "a");
+        assert_eq!(sanitize_name("../x"), ".._x");
+        assert_eq!(sanitize_name("con"), "_con");
+        assert_eq!(sanitize_name("Nul.txt"), "_Nul.txt");
+        assert_eq!(sanitize_name("COM1"), "_COM1");
+        assert_eq!(sanitize_name("COM0"), "COM0");
+        assert_eq!(sanitize_name("Console"), "Console");
     }
 
     #[test]

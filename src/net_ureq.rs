@@ -25,18 +25,20 @@ fn agent() -> &'static ureq::Agent {
 pub type Body = ureq::BodyReader<'static>;
 
 pub fn open(req: &Request) -> Result<(u16, Body), TransportError> {
-    let result = if req.post {
-        let mut r = agent().post(req.url);
-        for (k, v) in &req.headers {
-            r = r.header(*k, v);
-        }
-        r.send(req.body)
-    } else {
-        let mut r = agent().get(req.url);
-        for (k, v) in &req.headers {
-            r = r.header(*k, v);
-        }
-        r.call()
+    macro_rules! with_headers {
+        ($r:expr) => {{
+            let mut r = $r;
+            for (k, v) in &req.headers {
+                r = r.header(*k, v);
+            }
+            r
+        }};
+    }
+    let result = match req.method {
+        super::Method::Get => with_headers!(agent().get(req.url)).call(),
+        super::Method::Delete => with_headers!(agent().delete(req.url)).call(),
+        super::Method::Post => with_headers!(agent().post(req.url)).send(req.body),
+        super::Method::Put => with_headers!(agent().put(req.url)).send(req.body),
     };
     let resp = result.map_err(convert)?;
     let status = resp.status().as_u16();

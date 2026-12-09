@@ -108,12 +108,6 @@ fn launcher_page(app: &mut App, ui: &mut egui::Ui) {
                 util::open_path(paths::root());
             }
         });
-        ui.label(
-            RichText::new(
-                "Put an empty portable.txt next to the exe to keep all data beside it instead.",
-            )
-            .color(theme::DIM_TEXT),
-        );
     });
     if changed {
         app.save_config();
@@ -123,6 +117,35 @@ fn launcher_page(app: &mut App, ui: &mut egui::Ui) {
 fn java_page(app: &mut App, ui: &mut egui::Ui) {
     title(ui, "Java");
     let mut changed = false;
+    ui.label(RichText::new("Java for all instances").strong());
+    let mut picked = None;
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        egui::Grid::new("java_global")
+            .num_columns(2)
+            .spacing([12.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("Installation");
+                let before = app.cfg.java_path.clone();
+                picked = super::edit::java_picker(
+                    ui,
+                    "global_java_sel",
+                    &mut app.cfg.java_path,
+                    &app.javas,
+                    "Automatic (Mojang runtime for each version)",
+                );
+                changed |= app.cfg.java_path != before;
+                ui.end_row();
+            });
+        ui.label(
+            RichText::new("An instance that picks its own Java in its Settings page uses that instead.")
+                .color(theme::DIM_TEXT),
+        );
+    });
+    if let Some(path) = picked {
+        app.check_java(None, path);
+    }
+    ui.add_space(8.0);
     ui.label(RichText::new("Memory and arguments (all instances)").strong());
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -300,16 +323,13 @@ fn accounts_page(app: &mut App, ui: &mut egui::Ui) {
             }
             ui.add_space(8.0);
             let microsoft = app.accounts.selected().is_some_and(|a| a.is_microsoft());
-            let uploading = app.skin_uploading.is_some();
-            if side_button(ui, "Change skin...", microsoft && !uploading) {
-                action = Some("skin");
+            if side_button(ui, "Refresh login", microsoft) {
+                action = Some("refresh");
             }
-            if uploading {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Uploading skin...");
-                });
-            } else if !microsoft && selected_uuid.is_some() {
+            if side_button(ui, "Profile...", microsoft) {
+                action = Some("profile");
+            }
+            if !microsoft && selected_uuid.is_some() {
                 ui.label(
                     RichText::new("Offline accounts use the default skin.").color(theme::DIM_TEXT),
                 );
@@ -454,37 +474,14 @@ fn accounts_page(app: &mut App, ui: &mut egui::Ui) {
             app.offline_name.clear();
             app.save_accounts();
         }
-        Some("skin") => {
-            let Some(acc) = app.accounts.selected().cloned() else {
-                return;
-            };
-            let Some(path) =
-                crate::sysdialog::pick_file("Choose a skin", Some(("Skin image", &["png"])))
-            else {
-                return;
-            };
-            match crate::skin::check_skin_file(&path) {
-                Ok(png) => {
-                    let preview = crate::skin::head_from_skin(&png).map(|h| {
-                        ui.ctx().load_texture(
-                            "skin-preview",
-                            egui::ColorImage::from_rgba_unmultiplied(h.size, &h.rgba),
-                            egui::TextureOptions::NEAREST,
-                        )
-                    });
-                    app.dialog = Some(super::dialogs::Dialog::Skin {
-                        account: acc.uuid,
-                        name: acc.name,
-                        file: path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
-                        png,
-                        slim: false,
-                        preview,
-                    });
-                }
-                Err(e) => app.toast(format!("{e:#}"), true),
+        Some("refresh") => {
+            if let Some(acc) = app.accounts.selected().cloned() {
+                app.refresh_login_now(&acc.uuid);
+            }
+        }
+        Some("profile") => {
+            if let Some(acc) = app.accounts.selected().cloned() {
+                app.open_profile(&acc.uuid);
             }
         }
         Some("remove") => {

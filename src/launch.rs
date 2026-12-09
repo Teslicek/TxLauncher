@@ -115,6 +115,8 @@ pub struct Prepared {
     pub display: String,
     /// Sent to the game through standard input, so it is never in the command line.
     token: String,
+    /// Set when this start records the startup cache, which is built once the game has closed.
+    recording: Option<CacheBuild>,
 }
 
 /// Stands in for the access token in the command line; `txlauncher.TokenHandoff` swaps the real
@@ -205,11 +207,12 @@ pub fn prepare(
     let jar_id = version.jar.clone().unwrap_or_else(|| version.id.clone());
 
     // Java first: the runtime download can run alongside nothing else, so do it before game files.
-    let (java, java_major) = match &inst.cfg.java_path {
+    // The instance's own Java, else the launcher's, else Mojang's runtime for the version.
+    let (java, java_major) = match inst.cfg.java_path.as_ref().or(cfg.java_path.as_ref()) {
         Some(p) => {
             if !p.exists() {
                 bail!(
-                    "The Java set for this instance doesn't exist: {}. Pick another one or set Java to Automatic.",
+                    "The selected Java doesn't exist: {}. Pick another one in the instance's or the launcher's Java settings.",
                     p.display()
                 );
             }
@@ -436,6 +439,9 @@ pub fn prepare(
     if java_major >= 12 {
         args.extend(RETURN_UNUSED_HEAP.iter().map(|a| a.to_string()));
     }
+    if java_major >= 17 {
+        args.push(NO_BASE64_INTRINSICS.into());
+    }
     args.extend(global_args);
     args.extend(instance_args);
     match &log_config {
@@ -489,19 +495,40 @@ pub fn prepare(
         }
     }
 
+    let mut recording = None;
     let aot = match java_major >= 25 {
-        true => startup_cache(&java, &args, &natives_dir, &util::sanitize_name(&run_tag)).map(Some),
+        true => cache_name(&java, &args, &natives_dir)
+            .and_then(|name| startup_cache(&paths::cache().join("aot"), &name, &util::sanitize_name(&run_tag)))
+            .map(Some),
         false => Ok(None),
     };
     match aot {
-        Ok(Some(Aot::Use(path))) => {
-            args.push(format!("-XX:AOTCache={}", path.display()));
+        Ok(Some(Aot::Use(cache))) => {
+            args.push(format!("-XX:AOTCache={}", cache.display()));
             log.launcher("Startup cache: used");
         }
-        Ok(Some(Aot::Record(path))) => {
-            args.push(format!("-XX:AOTCacheOutput={}", path.display()));
-            log.launcher("Startup cache: recording this start; Java saves it when the game closes normally, and later starts are faster");
+        Ok(Some(Aot::Build { config, cache })) => {
+            progress.stage("Building the startup cache");
+            let build = CacheBuild { java: java.clone(), jvm_args: args.clone(), config, cache };
+            match build.run() {
+                Ok(took) => {
+                    args.push(format!("-XX:AOTCache={}", build.cache.display()));
+                    match took {
+                        Some(t) => log.launcher(format!("Startup cache: built from an earlier start's recording in {:.1} s, and used", t.as_secs_f64())),
+                        None => log.launcher("Startup cache: used"),
+                    }
+                }
+                Err(e) => log.push(format!("Startup cache not built: {e:#}"), Level::Warn),
+            }
         }
+        Ok(Some(Aot::Record { config, cache })) => {
+            let build = CacheBuild { java: java.clone(), jvm_args: args.clone(), config, cache };
+            args.push("-XX:AOTMode=record".into());
+            args.push(format!("-XX:AOTConfiguration={}", build.config.display()));
+            log.launcher("Startup cache: recording this start; the cache is built from it after the game closes, and later starts are faster");
+            recording = Some(build);
+        }
+        Ok(Some(Aot::Busy)) => log.launcher("Startup cache: not used; an earlier start's cache is still being made"),
         Ok(None) => log.launcher(format!("Startup cache: not used, it needs Java 25 or newer (this is Java {java_major})")),
         Err(e) => log.push(format!("Startup cache not used: {e:#}"), Level::Warn),
     }
@@ -528,6 +555,7 @@ pub fn prepare(
         game_dir,
         display,
         token,
+        recording,
     })
 }
 
@@ -577,23 +605,22 @@ fn log_argument(arg: &str) -> String {
 
 enum Aot {
     Use(PathBuf),
-    /// This start records the cache into the file.
-    Record(PathBuf),
+    /// A recording an earlier start left, taken by this start to build the cache from first.
+    Build { config: PathBuf, cache: PathBuf },
+    /// This start records into `config`; the cache is built from it after the game closes.
+    Record { config: PathBuf, cache: PathBuf },
+    /// An earlier start's recording is still being written, or its cache built.
+    Busy,
 }
 
-/// Java 25+ can save what a start loaded, linked and found hot in an AOT cache, and reuse it
-/// (measured on 26.3 with 73 mods, with `unpacked_jar`: 6.8 s to the title screen, 5.2 s). Java
-/// only uses a cache made by the same Java build, with the same class path (the Minecraft version
-/// and loader) and the JVM options that shape it (`cache_key_arg`), so it is named by those alone:
-/// instances with the same version and loader share it, and like downloaded libraries it is kept,
-/// so going back to an earlier Java or setting finds its cache again. Mods aren't on the class
-/// path, so they don't count.
-///
-/// Recording: each recording start gets a file of its own, which Java writes when that game
-/// closes normally (a killed game writes nothing, and blocks nothing). The next start keeps the
-/// first finished one as the cache; others, from copies started together, are the same cache
-/// again and are removed.
-fn startup_cache(java: &Path, jvm_args: &[String], natives_dir: &Path, run: &str) -> Result<Aot> {
+/// The startup cache's name. Java 25+ can save what a start loaded, linked and found hot in an AOT
+/// cache, and reuse it (measured on 26.3 with 73 mods, with `unpacked_jar`: 6.8 s to the title
+/// screen, 5.2 s). Java only uses a cache made by the same Java build, with the same class path (the
+/// Minecraft version and loader) and the JVM options that shape it (`cache_key_arg`), so it is named
+/// by those alone: instances with the same version and loader share it, and like downloaded
+/// libraries it is kept, so going back to an earlier Java or setting finds its cache again. Mods
+/// aren't on the class path, so they don't count.
+fn cache_name(java: &Path, jvm_args: &[String], natives_dir: &Path) -> Result<String> {
     let meta = std::fs::metadata(java).with_context(|| format!("reading {}", java.display()))?;
     let modified = meta.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_secs();
     // The natives folder is new for every run, so it isn't part of the name.
@@ -603,33 +630,116 @@ fn startup_cache(java: &Path, jvm_args: &[String], natives_dir: &Path, run: &str
         key.push('\n');
         key.push_str(&a);
     }
-    let name = &util::hex(&crate::hash::sha1(key.as_bytes()))[..16];
-    let dir = paths::cache().join("aot");
-    let done = dir.join(format!("{name}.aot"));
-    if done.exists() {
-        return Ok(Aot::Use(done));
+    Ok(util::hex(&crate::hash::sha1(key.as_bytes()))[..16].to_string())
+}
+
+/// What this start does with the startup cache `name` in `dir`. A start without one records, and
+/// once its game has closed the launcher builds the cache from that in a Java of its own
+/// (`CacheBuild`). Java can build it in the game's process as it closes (`-XX:AOTCacheOutput`),
+/// but on 26.3 that kept the process open 19 s after the game stopped, and Minecraft writes a crash
+/// report and exits with code -8 when its process is still open 15 s after the game stopped. Loading
+/// 26.3's 11,383 classes, recording took 3.7 s as Java closed, and building took 3.5 s.
+///
+/// A recording whose game closed after the launcher did, or that a shortcut started, is built by
+/// the next start. Copies started together each record; once one became the cache, the rest are
+/// removed.
+fn startup_cache(dir: &Path, name: &str, run: &str) -> Result<Aot> {
+    let cache = dir.join(format!("{name}.aot"));
+    // A build's output is open until it is done; one that isn't was left by a launcher that closed.
+    let building = leftovers(dir, name, ".aot.part")
+        .iter()
+        .filter(|p| std::fs::remove_file(p).is_err())
+        .count()
+        > 0;
+    let recorded = leftovers(dir, name, ".aotconf");
+    if cache.exists() {
+        for config in recorded {
+            let _ = std::fs::remove_file(config);
+        }
+        return Ok(Aot::Use(cache));
     }
-    let finished: Vec<PathBuf> = std::fs::read_dir(&dir)
+    if building {
+        return Ok(Aot::Busy);
+    }
+    let config = dir.join(format!("{name}.{run}.aotconf"));
+    // Java writes a recording as its game closes, and it can't be renamed before it is complete.
+    if recorded.iter().any(|r| std::fs::rename(r, &config).is_ok()) {
+        return Ok(Aot::Build { config, cache });
+    }
+    if !recorded.is_empty() {
+        return Ok(Aot::Busy);
+    }
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(Aot::Record { config, cache })
+}
+
+/// Files of the startup cache `name` ending in `ending`, left by earlier starts.
+fn leftovers(dir: &Path, name: &str, ending: &str) -> Vec<PathBuf> {
+    let prefix = format!("{name}.");
+    std::fs::read_dir(dir)
         .map(|rd| {
             rd.flatten()
-                .filter(|e| {
-                    let file = e.file_name().to_string_lossy().into_owned();
-                    file.starts_with(&format!("{name}.")) && file.ends_with(".recording.aot")
-                })
-                .filter(|e| e.metadata().is_ok_and(|m| m.len() > 0))
                 .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|f| f.to_str())
+                        .is_some_and(|f| f.starts_with(&prefix) && f.ends_with(ending))
+                })
                 .collect()
         })
-        .unwrap_or_default();
-    // One still being written is open, and can't be renamed yet.
-    if let Some(kept) = finished.iter().find(|f| std::fs::rename(f, &done).is_ok()) {
-        for extra in finished.iter().filter(|f| *f != kept) {
-            let _ = std::fs::remove_file(extra);
+        .unwrap_or_default()
+}
+
+/// Builds the startup cache from a start's recording (`startup_cache`).
+struct CacheBuild {
+    java: PathBuf,
+    /// The recording start's JVM options, which the cache is made for.
+    jvm_args: Vec<String>,
+    config: PathBuf,
+    cache: PathBuf,
+}
+
+impl CacheBuild {
+    /// Builds the cache in a Java of its own and returns how long that took, or None when another
+    /// start built it first.
+    fn run(&self) -> Result<Option<std::time::Duration>> {
+        if self.cache.exists() {
+            let _ = std::fs::remove_file(&self.config);
+            return Ok(None);
         }
-        return Ok(Aot::Use(done));
+        if !self.config.is_file() {
+            bail!("there is no recording to build it from, as the game didn't close normally");
+        }
+        let started = std::time::Instant::now();
+        // Renamed once complete, so no start uses a cache half written.
+        let part = self.config.with_extension("aot.part");
+        let mut cmd = std::process::Command::new(&self.java);
+        cmd.args(&self.jvm_args)
+            .arg("-XX:AOTMode=create")
+            .arg(format!("-XX:AOTConfiguration={}", self.config.display()))
+            .arg(format!("-XX:AOTCache={}", part.display()));
+        java::no_window(&mut cmd);
+        let output = cmd.output().with_context(|| format!("starting {}", self.java.display()));
+        let _ = std::fs::remove_file(&self.config);
+        let output = output?;
+        if !output.status.success() {
+            let _ = std::fs::remove_file(&part);
+            bail!(
+                "Java exited with code {}:\n{}{}",
+                output.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        if let Err(e) = std::fs::rename(&part, &self.cache) {
+            let _ = std::fs::remove_file(&part);
+            // Another start's build of the same cache finished first, and a game has it open.
+            if !self.cache.exists() {
+                return Err(e).with_context(|| format!("saving {}", self.cache.display()));
+            }
+        }
+        Ok(Some(started.elapsed()))
     }
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    Ok(Aot::Record(dir.join(format!("{name}.{run}.recording.aot"))))
 }
 
 /// What a JVM option adds to the startup cache's name. Tested on Java 27: a cache made with 4 GB
@@ -722,6 +832,11 @@ const RETURN_UNUSED_HEAP: [&str; 3] = [
     "-XX:MaxHeapFreeRatio=30",
 ];
 
+/// Turns off Java's CPU-specific Base64 code: its AVX-512 version (Ryzen 7000 and 9000) mis-decodes
+/// input, a security hole (hosting advisory of 2026-11-18). Java 17 and newer have that code; the
+/// flag is safe to drop once every Java in use is patched.
+const NO_BASE64_INTRINSICS: &str = "-XX:-UseBASE64Intrinsics";
+
 /// How long each step of `prepare` took, for the log.
 struct Steps {
     started: std::time::Instant,
@@ -780,11 +895,20 @@ fn legacy_assets(index: &AssetIndex, id: &str, game_dir: &Path) -> Result<PathBu
 }
 
 /// Removes natives folders of earlier runs. Folders still in use by a running game fail to
-/// delete on Windows and are simply left for next time.
+/// delete on Windows and are simply left for next time. A game started moments ago may not have
+/// loaded its DLLs yet, so recent folders are left alone too: a second copy launched right after
+/// the first would otherwise pull the natives out from under it.
 fn clean_old_natives(root: &Path) {
+    const KEEP_RECENT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
     if let Ok(rd) = std::fs::read_dir(root) {
         for e in rd.flatten() {
-            let _ = std::fs::remove_dir_all(e.path());
+            let recent = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < KEEP_RECENT));
+            if !recent {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
         }
     }
 }
@@ -897,6 +1021,13 @@ pub fn run(prepared: Prepared, log: Arc<LogBuffer>, on_start: impl FnOnce(u32)) 
     let _ = t2.join();
     let code = status.code().unwrap_or(-1);
     log.launcher(format!("Game exited with code {code}"));
+    if let Some(build) = &prepared.recording {
+        match build.run() {
+            Ok(Some(took)) => log.launcher(format!("Startup cache: built in {:.1} s; later starts use it", took.as_secs_f64())),
+            Ok(None) => log.launcher("Startup cache: another start already built it"),
+            Err(e) => log.push(format!("Startup cache not built: {e:#}"), Level::Warn),
+        }
+    }
     log.flush();
     let diagnosis = if code != 0 {
         let lines: Vec<String> = tail.lock().unwrap().iter().cloned().collect();
@@ -995,6 +1126,73 @@ mod tests {
         }
         assert_eq!(heap_bytes("1073741824"), Some(1 << 30));
         assert_eq!(heap_bytes("4096M"), Some(4096 << 20));
+    }
+
+    #[test]
+    fn startup_cache_records_builds_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!("tx-aot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let name = "0123456789abcdef";
+        let file = |f: &str| dir.join(format!("{name}.{f}"));
+
+        match startup_cache(&dir, name, "Steve-1").unwrap() {
+            Aot::Record { config, cache } => {
+                assert_eq!(config, file("Steve-1.aotconf"));
+                assert_eq!(cache, file("aot"));
+            }
+            _ => panic!("a start without a cache records one"),
+        }
+        assert!(dir.is_dir(), "the folder is made for Java to record into");
+
+        std::fs::write(file("Steve-1.aotconf"), b"recorded").unwrap();
+        let other = dir.join("fedcba9876543210.Alex-9.aotconf");
+        std::fs::write(&other, b"another cache's recording").unwrap();
+        match startup_cache(&dir, name, "Alex-2").unwrap() {
+            Aot::Build { config, cache } => {
+                assert_eq!(config, file("Alex-2.aotconf"));
+                assert_eq!(std::fs::read(&config).unwrap(), b"recorded");
+                assert_eq!(cache, file("aot"));
+            }
+            _ => panic!("a recording no launcher built is built by the next start"),
+        }
+        assert!(!file("Steve-1.aotconf").exists());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 1;
+            let writing = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(file("Alex-2.aot.part"))
+                .unwrap();
+            assert!(matches!(startup_cache(&dir, name, "Bob-3").unwrap(), Aot::Busy), "a build still writing is left alone");
+            drop(writing);
+        }
+
+        std::fs::write(file("aot"), b"cache").unwrap();
+        std::fs::write(file("Bob-3.aot.part"), b"left by a launcher that closed").unwrap();
+        assert!(matches!(startup_cache(&dir, name, "Bob-4").unwrap(), Aot::Use(p) if p == file("aot")));
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, [format!("{name}.aot"), "fedcba9876543210.Alex-9.aotconf".to_string()]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn keeps_natives_a_starting_game_needs() {
+        let root = std::env::temp_dir().join(format!("tx-natives-{}", std::process::id()));
+        let run = root.join("Steve-1");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("lwjgl.dll"), b"x").unwrap();
+        clean_old_natives(&root);
+        assert!(run.join("lwjgl.dll").is_file(), "a folder made moments ago is still being started");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

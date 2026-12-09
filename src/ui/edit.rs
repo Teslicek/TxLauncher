@@ -66,6 +66,9 @@ pub struct EditState {
     log_generation: u64,
     live_filter: FilterCache,
     file_filter: FilterCache,
+    /// What's selected in the Minecraft log and in Other logs.
+    live_selection: LogSelection,
+    file_selection: LogSelection,
     version: Option<VersionDraft>,
     /// The Servers page's list, read on each visit.
     pub servers: Option<Result<crate::servers::ServerList, String>>,
@@ -90,6 +93,8 @@ impl Default for EditState {
             log_generation: 0,
             live_filter: FilterCache::default(),
             file_filter: FilterCache::default(),
+            live_selection: LogSelection::default(),
+            file_selection: LogSelection::default(),
             version: None,
             servers: None,
             selected_server: None,
@@ -1009,11 +1014,18 @@ fn level_color(level: Level) -> Color32 {
 /// following until the view is back at the end).
 fn log_view<'a>(
     ui: &mut egui::Ui,
+    sel: &mut LogSelection,
+    source: u64,
     count: usize,
     follow: bool,
     jump: bool,
     row: impl Fn(usize) -> (&'a str, Level),
 ) {
+    // A cleared log, or a search whose matches went with the oldest lines, can leave fewer lines
+    // than the selection reaches.
+    if sel.source != source || sel.anchor.0.max(sel.head.0) >= count {
+        *sel = LogSelection { source, ..LogSelection::default() };
+    }
     egui::Frame::new()
         .fill(theme::BASE)
         .stroke(egui::Stroke::new(1.0, theme::BORDER))
@@ -1030,30 +1042,166 @@ fn log_view<'a>(
             visuals.widgets.inactive.bg_fill = Color32::from_rgb(90, 90, 90);
             visuals.widgets.hovered.bg_fill = Color32::from_rgb(130, 130, 130);
             visuals.widgets.active.bg_fill = theme::DIM_TEXT;
+            let font = egui::TextStyle::Monospace.resolve(ui.style());
             let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
             let height = ui.available_height() - 36.0;
+            // Selecting stops the view from following new lines, so it doesn't run away.
             let mut area = egui::ScrollArea::both()
                 .auto_shrink(false)
                 .max_height(height)
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                .stick_to_bottom(follow);
+                // Dragging over the text selects it; the bars and the wheel scroll.
+                .scroll_source(egui::scroll_area::ScrollSource { drag: false, ..Default::default() })
+                .stick_to_bottom(follow && !sel.dragging);
             if jump {
                 // The content's full height; the scroll area clamps it to the last screen.
                 let spacing = ui.spacing().item_spacing.y;
                 area = area.vertical_scroll_offset(count as f32 * (row_height + spacing));
             }
             area.show_rows(ui, row_height, count, |ui, range| {
-                    for i in range {
+                // A search that matches nothing.
+                if count == 0 {
+                    return;
+                }
+                let pitch = row_height + ui.spacing().item_spacing.y;
+                let top = ui.max_rect().top();
+                let left = ui.max_rect().left();
+                let painter = ui.painter().clone();
+                let galleys: Vec<_> = range
+                    .clone()
+                    .map(|i| {
                         let (text, level) = row(i);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(text).monospace().color(level_color(level)),
-                            )
-                            .extend(),
+                        painter.layout_no_wrap(text.to_string(), font.clone(), level_color(level))
+                    })
+                    .collect();
+                let char_width = painter.layout_no_wrap("0".into(), font.clone(), Color32::WHITE).size().x;
+                let width = galleys.iter().map(|g| g.size().x).fold(ui.available_width(), f32::max);
+                let rect = egui::Rect::from_min_size(
+                    egui::pos2(left, top),
+                    egui::vec2(width, range.len() as f32 * pitch),
+                );
+                let resp = ui.interact(rect, egui::Id::new("log_view_text"), egui::Sense::click_and_drag());
+                ui.allocate_rect(rect, egui::Sense::hover());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+                }
+
+                // A point in the view as (line, character); lines above or below the screen count too,
+                // so a drag past the edge keeps selecting while the view scrolls.
+                let at = |p: egui::Pos2| -> (usize, usize) {
+                    let line = (range.start as f32 + ((p.y - top) / pitch).floor()).clamp(0.0, (count - 1) as f32) as usize;
+                    let chars = row(line).0.chars().count();
+                    let column = match line.checked_sub(range.start).and_then(|k| galleys.get(k)) {
+                        Some(g) => g.cursor_from_pos(egui::vec2(p.x - left, row_height / 2.0)).index,
+                        None => ((p.x - left) / char_width).round().max(0.0) as usize,
+                    };
+                    (line, column.min(chars))
+                };
+                let pointer = ui.input(|i| i.pointer.interact_pos());
+                if resp.is_pointer_button_down_on() && !sel.dragging && let Some(p) = pointer {
+                    let here = at(p);
+                    if !ui.input(|i| i.modifiers.shift) {
+                        sel.anchor = here;
+                    }
+                    sel.head = here;
+                    sel.dragging = true;
+                    resp.request_focus();
+                }
+                if sel.dragging {
+                    if !ui.input(|i| i.pointer.primary_down()) {
+                        sel.dragging = false;
+                    } else if let Some(p) = pointer {
+                        sel.head = at(p);
+                        // Past the top or bottom edge: scroll that way, faster the further out.
+                        let view = ui.clip_rect();
+                        let past = if p.y < view.top() { p.y - view.top() } else if p.y > view.bottom() { p.y - view.bottom() } else { 0.0 };
+                        if past != 0.0 {
+                            ui.scroll_with_delta(egui::vec2(0.0, -past.clamp(-80.0, 80.0) * 0.5));
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                }
+                if resp.has_focus() {
+                    let (all, copy) = ui.input_mut(|i| {
+                        (
+                            i.consume_key(egui::Modifiers::COMMAND, egui::Key::A),
+                            i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
+                        )
+                    });
+                    if all {
+                        sel.anchor = (0, 0);
+                        sel.head = (count - 1, row(count - 1).0.chars().count());
+                    }
+                    if copy && let Some((from, to)) = sel.range() {
+                        ui.ctx().copy_text(selected_text(from, to, &row));
+                    }
+                }
+
+                let shade = theme::HIGHLIGHT.gamma_multiply(0.35);
+                for (k, g) in galleys.iter().enumerate() {
+                    let line = range.start + k;
+                    let y = top + k as f32 * pitch;
+                    if let Some((from, to)) = sel.range()
+                        && (from.0..=to.0).contains(&line)
+                    {
+                        let first = if line == from.0 { from.1 } else { 0 };
+                        let last = if line == to.0 { to.1 } else { g.job.text.chars().count() };
+                        let x0 = g.pos_from_cursor(egui::text::CCursor::new(first)).min.x;
+                        // A selected line break shows as one character's width past the end.
+                        let x1 = g.pos_from_cursor(egui::text::CCursor::new(last)).min.x
+                            + if line < to.0 { char_width } else { 0.0 };
+                        painter.rect_filled(
+                            egui::Rect::from_min_max(egui::pos2(left + x0, y), egui::pos2(left + x1, y + row_height)),
+                            0.0,
+                            shade,
                         );
                     }
-                });
+                    painter.galley(egui::pos2(left, y), g.clone(), theme::TEXT);
+                }
+            });
         });
+}
+
+/// A selection in a log view, by line and character of the lines shown (after the search filter),
+/// so it can take in lines off screen: drag to select (past an edge scrolls), shift+click to
+/// extend, Ctrl+A for everything, Ctrl+C to copy.
+#[derive(Default)]
+pub struct LogSelection {
+    /// The log and search it belongs to; another one starts with nothing selected.
+    source: u64,
+    /// Where the mouse went down and where the selection now ends, as (line, character).
+    anchor: (usize, usize),
+    head: (usize, usize),
+    dragging: bool,
+}
+
+impl LogSelection {
+    /// Start and end in reading order; None when nothing is selected.
+    fn range(&self) -> Option<((usize, usize), (usize, usize))> {
+        (self.anchor != self.head).then(|| (self.anchor.min(self.head), self.anchor.max(self.head)))
+    }
+}
+
+/// Identifies a log and its search, for `LogSelection::source`.
+fn selection_source(log: u64, filter: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (log, filter).hash(&mut h);
+    h.finish()
+}
+
+/// The text from `from` to `to` (line, character), lines joined with newlines.
+fn selected_text<'a>(from: (usize, usize), to: (usize, usize), row: &impl Fn(usize) -> (&'a str, Level)) -> String {
+    let chars = |s: &str, a: usize, b: usize| -> String { s.chars().skip(a).take(b.saturating_sub(a)).collect() };
+    (from.0..=to.0)
+        .map(|line| {
+            let text = row(line).0;
+            let first = if line == from.0 { from.1 } else { 0 };
+            let last = if line == to.0 { to.1 } else { text.chars().count() };
+            chars(text, first, last)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Indices of the lines matching the search box, recomputed only when the log or the search
@@ -1161,7 +1309,8 @@ fn log_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
         Some(s) => {
             let lines = s.log.lines.lock().unwrap();
             if edit.log_filter.is_empty() {
-                log_view(ui, lines.len(), edit.log_follow, edit.log_jump, |i| {
+                let source = selection_source(s.run, "");
+                log_view(ui, &mut edit.live_selection, source, lines.len(), edit.log_follow, edit.log_jump, |i| {
                     (lines[i].text.as_str(), lines[i].level)
                 });
             } else {
@@ -1173,12 +1322,13 @@ fn log_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
                     &edit.log_filter,
                     lines.iter().map(|l| l.text.as_str()),
                 );
-                log_view(ui, rows.len(), edit.log_follow, edit.log_jump, |i| {
+                let source = selection_source(s.run, &edit.log_filter);
+                log_view(ui, &mut edit.live_selection, source, rows.len(), edit.log_follow, edit.log_jump, |i| {
                     (lines[rows[i]].text.as_str(), lines[rows[i]].level)
                 });
             }
         }
-        None => log_view(ui, 1, false, false, |_| {
+        None => log_view(ui, &mut LogSelection::default(), 0, 1, false, false, |_| {
             (
                 "Launch the instance to see its log here. Older logs are under \"Other logs\".",
                 Level::Launcher,
@@ -1347,17 +1497,21 @@ fn other_logs_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
                 &edit.log_filter,
                 log.lines.iter().map(|(t, _)| t.as_str()),
             );
-            log_view(ui, rows.len(), false, false, |i| {
+            let source = selection_source(log.generation, &edit.log_filter);
+            log_view(ui, &mut edit.file_selection, source, rows.len(), false, false, |i| {
                 (log.lines[rows[i]].0.as_str(), log.lines[rows[i]].1)
             });
         }
-        Some(log) => log_view(ui, log.lines.len(), false, false, |i| {
-            (log.lines[i].0.as_str(), log.lines[i].1)
-        }),
-        None if edit.log_request.is_some() => {
-            log_view(ui, 1, false, false, |_| ("Loading...", Level::Launcher));
+        Some(log) => {
+            let source = selection_source(log.generation, "");
+            log_view(ui, &mut edit.file_selection, source, log.lines.len(), false, false, |i| {
+                (log.lines[i].0.as_str(), log.lines[i].1)
+            });
         }
-        None => log_view(ui, 1, false, false, |_| ("No log files yet.", Level::Launcher)),
+        None if edit.log_request.is_some() => {
+            log_view(ui, &mut LogSelection::default(), 0, 1, false, false, |_| ("Loading...", Level::Launcher));
+        }
+        None => log_view(ui, &mut LogSelection::default(), 0, 1, false, false, |_| ("No log files yet.", Level::Launcher)),
     }
     ui.horizontal(|ui| {
         ui.label("Search:");
@@ -1385,6 +1539,7 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
     let mut action = None;
     let mut browse_java = None;
     let total_ram = app.total_ram;
+    let launcher_java = app.cfg.java_path.clone();
     egui::ScrollArea::vertical().show(ui, |ui| {
         ui.label(RichText::new("Java").strong());
         egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -1394,39 +1549,11 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
                 .spacing([12.0, 8.0])
                 .show(ui, |ui| {
                     ui.label("Installation");
-                    ui.horizontal(|ui| {
-                        let label = cfg
-                            .java_path
-                            .as_ref()
-                            .map(|p| p.to_string_lossy().to_string())
-                            .unwrap_or_else(|| "Automatic (Mojang runtime)".into());
-                        egui::ComboBox::from_id_salt("inst_java_sel")
-                            .selected_text(label)
-                            .width(360.0)
-                            .show_ui(ui, |ui| {
-                                theme::no_gaps(ui);
-                                ui.selectable_value(
-                                    &mut cfg.java_path,
-                                    None,
-                                    "Automatic (Mojang runtime)",
-                                );
-                                for j in javas {
-                                    ui.selectable_value(
-                                        &mut cfg.java_path,
-                                        Some(j.path.clone()),
-                                        format!(
-                                            "Java {} ({})  {}",
-                                            j.version,
-                                            j.arch,
-                                            j.path.display()
-                                        ),
-                                    );
-                                }
-                            });
-                        if ui.button("Browse...").clicked() {
-                            browse_java = pick_java_file();
-                        }
-                    });
+                    let unset = match &launcher_java {
+                        Some(p) => format!("Launcher setting ({})", p.display()),
+                        None => "Automatic (Mojang runtime)".into(),
+                    };
+                    browse_java = java_picker(ui, "inst_java_sel", &mut cfg.java_path, javas, &unset);
                     ui.end_row();
                     ui.label("Memory");
                     ui.horizontal(|ui| {
@@ -1541,12 +1668,48 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
         app.run_action(&inst.id, a);
     }
     if let Some(path) = browse_java {
-        app.check_java(&inst.id, path);
+        app.check_java(Some(&inst.id), path);
     }
     // Settings apply as they are changed, like Prism.
     if cfg != inst.cfg {
         app.update_instance(&inst.id, |c| *c = cfg);
     }
+}
+
+/// Choice of Java: `unset` (None) or a found installation in a dropdown, and Browse... for any
+/// other. Returns a file picked with Browse, to be checked (`App::check_java`) before it's used.
+pub fn java_picker(
+    ui: &mut egui::Ui,
+    id: &str,
+    choice: &mut Option<PathBuf>,
+    javas: &[crate::java::JavaInstall],
+    unset: &str,
+) -> Option<PathBuf> {
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        let label = choice
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| unset.to_string());
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(label)
+            .width(360.0)
+            .show_ui(ui, |ui| {
+                theme::no_gaps(ui);
+                ui.selectable_value(choice, None, unset);
+                for j in javas {
+                    ui.selectable_value(
+                        choice,
+                        Some(j.path.clone()),
+                        format!("Java {} ({})  {}", j.version, j.arch, j.path.display()),
+                    );
+                }
+            });
+        if ui.button("Browse...").clicked() {
+            picked = pick_java_file();
+        }
+    });
+    picked
 }
 
 /// File picker for a Java executable.
@@ -1562,6 +1725,91 @@ pub fn pick_java_file() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The real view with simulated mouse and keys: dragging past the bottom edge scrolls and keeps
+    /// selecting, Ctrl+C copies what's selected, Ctrl+A selects every line.
+    #[test]
+    fn mouse_and_keys_select_in_the_log() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::fonts::definitions().unwrap());
+        theme::apply(&ctx);
+        let lines: Vec<String> = (0..300).map(|i| format!("line {i}")).collect();
+        let row = |i: usize| (lines[i].as_str(), Level::Info);
+        let mut sel = LogSelection::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+        let frame = |events: Vec<egui::Event>, sel: &mut LogSelection| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| log_view(ui, sel, 1, lines.len(), false, false, row));
+            })
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(Vec::new(), &mut sel);
+        let start = egui::pos2(40.0, 30.0);
+        frame(vec![egui::Event::PointerMoved(start), button(start, true)], &mut sel);
+        assert!(sel.dragging);
+        let below = egui::pos2(40.0, 395.0);
+        for _ in 0..40 {
+            frame(vec![egui::Event::PointerMoved(below)], &mut sel);
+        }
+        frame(vec![button(below, false)], &mut sel);
+        assert!(!sel.dragging);
+        let (from, to) = sel.range().expect("something is selected");
+        assert!(to.0 > from.0 + 30, "the view scrolled down while selecting: {from:?}..{to:?}");
+
+        let out = frame(vec![egui::Event::Copy], &mut sel);
+        let copied = out.platform_output.commands.iter().find_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        });
+        let copied = copied.expect("Ctrl+C copied the selection");
+        assert_eq!(copied.lines().count(), to.0 - from.0 + 1);
+        assert!(copied.lines().last().is_some_and(|l| lines[to.0].starts_with(l)));
+
+        let ctrl_a = egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        frame(vec![ctrl_a], &mut sel);
+        assert_eq!(sel.range(), Some(((0, 0), (299, "line 299".len()))));
+    }
+
+    /// After Clear the log has fewer lines than the selection reached: copying must not read past
+    /// the end.
+    #[test]
+    fn a_shorter_log_drops_the_selection() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::fonts::definitions().unwrap());
+        let lines: Vec<String> = (0..3).map(|i| format!("line {i}")).collect();
+        let mut sel = LogSelection { source: 1, anchor: (10, 0), head: (40, 2), dragging: false };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+        let input = egui::RawInput { screen_rect: Some(screen), events: vec![egui::Event::Copy], ..Default::default() };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                log_view(ui, &mut sel, 1, lines.len(), false, false, |i| (lines[i].as_str(), Level::Info))
+            });
+        });
+        assert_eq!(sel.range(), None);
+    }
+
+    #[test]
+    fn copies_a_selection_across_lines() {
+        let lines = ["first line", "second", "third line"];
+        let row = |i: usize| (lines[i], Level::Info);
+        assert_eq!(selected_text((0, 6), (2, 5), &row), "line\nsecond\nthird");
+        assert_eq!(selected_text((1, 0), (1, 3), &row), "sec");
+        let sel = LogSelection { source: 0, anchor: (2, 1), head: (0, 4), dragging: false };
+        assert_eq!(sel.range(), Some(((0, 4), (2, 1))), "backwards drags read forwards");
+        assert_eq!(LogSelection::default().range(), None);
+    }
 
     #[test]
     fn search_ignores_case() {

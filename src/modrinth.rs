@@ -209,7 +209,7 @@ pub fn projects(ids: &[String]) -> Result<Vec<Project>> {
 
 /// Raw bytes of a small file such as a project icon.
 pub fn fetch_bytes(url: &str) -> Result<Vec<u8>> {
-    Ok(net::send(false, url, None, net::Body::Empty)?
+    Ok(net::send(net::Method::Get, url, None, net::Body::Empty)?
         .error_for_status()?
         .body)
 }
@@ -261,10 +261,15 @@ pub fn versions_for_hashes(hashes: &[String]) -> Result<HashMap<String, Version>
     )
 }
 
+/// Downloads a version's file into `dir`. Its name comes from whoever uploaded it, so a name
+/// that isn't a plain file name (a path, a drive) is refused instead of written elsewhere.
 pub fn download_file(file: &VersionFile, dir: &Path) -> Result<()> {
+    let name = crate::zipread::safe_relative(&file.filename)
+        .filter(|p| p.components().count() == 1)
+        .with_context(|| format!("Modrinth names the file \"{}\", which isn't a plain file name", file.filename))?;
     let dl = net::Dl::new(
         &file.url,
-        dir.join(&file.filename),
+        dir.join(name),
         file.hashes.get("sha1").cloned(),
         Some(file.size),
     );

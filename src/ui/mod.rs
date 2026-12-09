@@ -2,6 +2,7 @@
 //! the left, and the selected instance's pages (or the settings) filling the rest of the window.
 
 mod add;
+mod bedrock;
 mod browse;
 mod dialogs;
 mod edit;
@@ -50,7 +51,8 @@ pub enum Msg {
         result: Res<Vec<(String, launch::Level)>>,
     },
     JavaChecked {
-        inst: String,
+        /// The instance it was picked for; None for the launcher setting.
+        inst: Option<String>,
         path: std::path::PathBuf,
         result: Option<JavaInstall>,
     },
@@ -106,12 +108,29 @@ pub enum Msg {
         uuid: String,
         icon: Icon,
     },
-    SkinUploaded {
-        uuid: String,
-        result: Res<Icon>,
-    },
     /// A desktop shortcut was written (or not).
     ShortcutCreated(Res<std::path::PathBuf>),
+    /// "Refresh login" finished.
+    LoginRefreshedByHand(Res<Account>),
+    /// The profile dialog's account: its profile, when its name may change, and its pictures.
+    ProfileLoaded {
+        uuid: String,
+        result: Res<dialogs::LoadedProfile>,
+    },
+    /// Whether a name is free: None if it is, else why not.
+    NameChecked {
+        uuid: String,
+        name: String,
+        result: Res<Option<String>>,
+    },
+    /// A change made in the profile dialog.
+    ProfileChanged {
+        uuid: String,
+        what: dialogs::ProfileChange,
+        result: Res<crate::skin::ProfileUpdate>,
+    },
+    /// A modpack was imported: (instance id, pack name).
+    ModpackImported(Res<(String, String)>),
     Updates {
         inst: String,
         result: Res<Vec<(ModEntry, Version)>>,
@@ -124,6 +143,17 @@ pub enum Msg {
         run: u64,
         pid: u32,
     },
+    BedrockList {
+        kind: crate::bedrock::Kind,
+        result: Res<Vec<crate::packs::Entry>>,
+    },
+    BedrockImported {
+        added: Vec<(crate::bedrock::Kind, String)>,
+        errors: Vec<String>,
+    },
+    BedrockStarted(Res<()>),
+    /// The newest Bedrock release's package version.
+    BedrockLatest(Res<String>),
     Exited {
         run: u64,
         result: Res<launch::Exit>,
@@ -157,6 +187,7 @@ pub enum View {
     Instance,
     Settings(SettingsPage),
     AddInstance,
+    Bedrock,
 }
 
 pub struct Toast {
@@ -198,6 +229,8 @@ pub struct App {
     config_unsaved: bool,
     /// A `refresh_logins` job is running.
     logins_refreshing: bool,
+    /// A modpack being imported: its file name, and how far it is.
+    importing: Option<(String, Arc<Progress>)>,
     /// Accounts (uuids) refreshed this session, and those Microsoft refused this session; the
     /// refused ones aren't tried again until the launcher restarts or they are signed in again.
     logins_checked: HashSet<String>,
@@ -232,7 +265,7 @@ pub struct App {
     pub packs_loading: HashSet<(String, crate::packs::Kind)>,
     /// Player heads by account uuid; None while loading.
     heads: HashMap<String, Option<egui::TextureHandle>>,
-    pub skin_uploading: Option<String>,
+    pub bedrock: bedrock::BedrockState,
 
     toasts: Vec<Toast>,
 }
@@ -275,6 +308,7 @@ impl App {
             unsaved_instances: HashSet::new(),
             config_unsaved: false,
             logins_refreshing: false,
+            importing: None,
             logins_checked: HashSet::new(),
             logins_refused: HashSet::new(),
             next_login_check: std::time::Instant::now() + LOGIN_CHECK,
@@ -296,7 +330,7 @@ impl App {
             packs: HashMap::new(),
             packs_loading: HashSet::new(),
             heads: HashMap::new(),
-            skin_uploading: None,
+            bedrock: bedrock::BedrockState::new(),
             toasts: Vec::new(),
         };
         for w in warnings {
@@ -466,9 +500,29 @@ impl App {
         self.spawn(|| Msg::JavaScan(crate::java::scan()));
     }
 
-    /// Tests a Java picked with Browse before saving it to the instance.
-    pub fn check_java(&mut self, inst: &str, path: std::path::PathBuf) {
-        let inst = inst.to_string();
+    /// Makes a new instance from a Modrinth modpack (.mrpack) in the background.
+    pub fn import_modpack(&mut self, file: std::path::PathBuf) {
+        if let Some((name, _)) = &self.importing {
+            self.toast(format!("Still importing {name}; import the next one when it's done."), true);
+            return;
+        }
+        let progress = Arc::new(Progress::default());
+        progress.stage("Reading the modpack");
+        let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.importing = Some((name, progress.clone()));
+        self.spawn(move || {
+            let result = crate::mrpack::read(&file).and_then(|pack| {
+                let inst = crate::mrpack::install(&file, &pack, &progress)?;
+                Ok((inst.id, pack.name))
+            });
+            Msg::ModpackImported(result.map_err(err_str))
+        });
+    }
+
+    /// Tests a Java picked with Browse before saving it to the instance, or to the launcher's
+    /// setting when `inst` is None.
+    pub fn check_java(&mut self, inst: Option<&str>, path: std::path::PathBuf) {
+        let inst = inst.map(str::to_string);
         self.spawn(move || {
             let result = crate::java::probe(&path);
             Msg::JavaChecked { inst, path, result }
@@ -619,20 +673,19 @@ impl App {
         self.heads.insert(uuid, Some(tex));
     }
 
-    /// Uploads a skin for a Microsoft account, refreshing its login first if needed.
-    pub fn upload_skin(&mut self, uuid: &str, png: Vec<u8>, slim: bool) {
-        let Some(account) = self
-            .accounts
-            .accounts
-            .iter()
-            .find(|a| a.uuid == uuid)
-            .cloned()
-        else {
+    /// Runs `job` in the background with a working login for the account (refreshed first when
+    /// it's about to run out), and hands its result to `done` for the UI.
+    pub fn with_login<T: 'static>(
+        &mut self,
+        uuid: &str,
+        job: impl FnOnce(&Account) -> anyhow::Result<T> + Send + 'static,
+        done: impl FnOnce(Res<T>) -> Msg + Send + 'static,
+    ) {
+        let Some(account) = self.accounts.accounts.iter().find(|a| a.uuid == uuid).cloned() else {
+            self.toast("That account was removed.", true);
             return;
         };
-        self.skin_uploading = Some(uuid.to_string());
         let (client_id, tx) = (self.cfg.msa_client_id.clone(), self.tx.clone());
-        let uuid = uuid.to_string();
         self.spawn(move || {
             let result = (|| {
                 let mut account = account;
@@ -640,13 +693,77 @@ impl App {
                     account = accounts::refresh(&client_id, &account)?;
                     let _ = tx.send(Msg::AccountRefreshed(account.clone()));
                 }
-                crate::skin::upload(account.access_token(), &account.uuid, png, slim)
+                job(&account)
             })();
-            Msg::SkinUploaded {
-                uuid,
-                result: result.map_err(err_str),
-            }
+            done(result.map_err(err_str))
         });
+    }
+
+    /// Renews the account's login now, whatever its age: picks up a changed name, and gets a
+    /// login going again that Microsoft refused earlier.
+    pub fn refresh_login_now(&mut self, uuid: &str) {
+        let Some(account) = self.accounts.accounts.iter().find(|a| a.uuid == uuid).cloned() else {
+            return;
+        };
+        let client_id = self.cfg.msa_client_id.clone();
+        self.spawn(move || Msg::LoginRefreshedByHand(accounts::refresh(&client_id, &account).map_err(err_str)));
+    }
+
+    /// Opens the profile dialog for the account and loads its profile.
+    pub fn open_profile(&mut self, uuid: &str) {
+        let Some(account) = self.accounts.accounts.iter().find(|a| a.uuid == uuid) else {
+            return;
+        };
+        self.dialog = Some(dialogs::Dialog::Profile(dialogs::ProfileEdit::new(account)));
+        self.load_profile(uuid);
+    }
+
+    /// Loads (again) the profile shown in the profile dialog.
+    fn load_profile(&mut self, uuid: &str) {
+        let id = uuid.to_string();
+        self.with_login(
+            uuid,
+            |a| {
+                let profile = crate::skin::profile(a.access_token())?;
+                let names = crate::skin::name_change(a.access_token())?;
+                let pictures = crate::skin::pictures(&profile);
+                Ok(dialogs::LoadedProfile::new(profile, names, pictures))
+            },
+            move |result| Msg::ProfileLoaded { uuid: id, result },
+        );
+    }
+
+    /// Keeps a renewed login: saved, given to Prism, and counted as checked this session. Microsoft
+    /// took it, so a refusal earlier this session no longer holds.
+    fn take_refreshed_login(&mut self, acc: Account) {
+        self.logins_refused.remove(&acc.uuid);
+        self.logins_checked.insert(acc.uuid.clone());
+        if let Some(existing) = self.accounts.accounts.iter_mut().find(|a| a.uuid == acc.uuid) {
+            *existing = acc;
+            self.save_accounts();
+        }
+        // Every login, not just this one: only the newer ones are written, and one that an
+        // earlier write missed gets there too.
+        if let Some(prism) = crate::prism::accounts_file(&self.cfg) {
+            let all = self.accounts.accounts.clone();
+            self.spawn(move || Msg::PrismShared(crate::prism::share(&prism, &all).map_err(err_str)));
+        }
+    }
+
+    /// Shows the account's head again from Minecraft, after its skin changed.
+    fn reload_head(&mut self, uuid: &str) {
+        if let Err(e) = crate::skin::forget_cached_skin(uuid) {
+            self.toast(format!("{e:#}"), true);
+        }
+        self.heads.remove(uuid);
+    }
+
+    /// The profile dialog, if it's open for this account.
+    fn profile_dialog(&mut self, uuid: &str) -> Option<&mut dialogs::ProfileEdit> {
+        match &mut self.dialog {
+            Some(dialogs::Dialog::Profile(p)) if p.uuid == uuid => Some(p),
+            _ => None,
+        }
     }
 
     pub fn running_count(&self, id: &str) -> usize {
@@ -825,7 +942,13 @@ impl App {
                     if !self.javas.iter().any(|x| x.path == j.path) {
                         self.javas.push(j);
                     }
-                    self.update_instance(&inst, |c| c.java_path = Some(path));
+                    match inst {
+                        Some(id) => self.update_instance(&id, |c| c.java_path = Some(path)),
+                        None => {
+                            self.cfg.java_path = Some(path);
+                            self.save_config();
+                        }
+                    }
                 }
                 None => self.toast(
                     format!("{} is not a working Java. Pick java.exe or javaw.exe from a Java installation's bin folder.", path.display()),
@@ -879,17 +1002,73 @@ impl App {
                 }
             }
             // An account removed while its refresh was running stays removed.
-            Msg::AccountRefreshed(acc) => {
-                self.logins_checked.insert(acc.uuid.clone());
-                if let Some(existing) = self.accounts.accounts.iter_mut().find(|a| a.uuid == acc.uuid) {
-                    *existing = acc.clone();
-                    self.save_accounts();
+            Msg::AccountRefreshed(acc) => self.take_refreshed_login(acc),
+            Msg::LoginRefreshedByHand(result) => match result {
+                Ok(acc) => {
+                    let before = self.accounts.accounts.iter().find(|a| a.uuid == acc.uuid).map(|a| a.name.clone());
+                    let text = match before {
+                        Some(old) if old != acc.name => format!("Login refreshed. {old} is now called {}.", acc.name),
+                        _ => format!("Login refreshed for {}.", acc.name),
+                    };
+                    self.reload_head(&acc.uuid.clone());
+                    self.take_refreshed_login(acc);
+                    self.toast(text, false);
                 }
-                // Every login, not just this one: only the newer ones are written, and one that an
-                // earlier write missed gets there too.
-                if let Some(prism) = crate::prism::accounts_file(&self.cfg) {
-                    let all = self.accounts.accounts.clone();
-                    self.spawn(move || Msg::PrismShared(crate::prism::share(&prism, &all).map_err(err_str)));
+                Err(e) => self.toast(format!("Couldn't refresh the login: {e}"), true),
+            },
+            Msg::ProfileLoaded { uuid, result } => {
+                let Some(p) = self.profile_dialog(&uuid) else { return };
+                // A failed reload keeps what's shown and says why.
+                match (&p.loaded, result) {
+                    (Some(Ok(_)), Err(e)) => self.toast(format!("Couldn't reload the profile: {e}"), true),
+                    (_, result) => p.loaded = Some(result),
+                }
+            }
+            Msg::NameChecked { uuid, name, result } => {
+                if let Some(p) = self.profile_dialog(&uuid) {
+                    p.checked = Some((name, result));
+                }
+            }
+            Msg::ProfileChanged { uuid, what, result } => {
+                if let Some(p) = self.profile_dialog(&uuid) {
+                    p.busy = false;
+                    p.confirm = false;
+                }
+                match result {
+                    Ok(mut update) => {
+                        if let Some(acc) = self.accounts.accounts.iter_mut().find(|a| a.uuid == uuid)
+                            && acc.name != update.profile.name
+                        {
+                            acc.name = update.profile.name.clone();
+                            self.save_accounts();
+                        }
+                        if let Some(head) = update.head.take() {
+                            self.set_head(uuid.clone(), &head);
+                        }
+                        // Minecraft's reply is the changed profile: no second request for it.
+                        if let Some(p) = self.profile_dialog(&uuid) {
+                            p.account_name = update.profile.name.clone();
+                            p.checked = None;
+                            p.new_name.clear();
+                            if let Some(Ok(loaded)) = &mut p.loaded {
+                                loaded.apply(update);
+                            }
+                        }
+                        self.toast(what.done(), false);
+                    }
+                    Err(e) => self.toast(format!("{}: {e}", what.failed()), true),
+                }
+            }
+            Msg::ModpackImported(result) => {
+                self.importing = None;
+                match result {
+                    Ok((id, name)) => {
+                        self.reload_instances();
+                        self.adding = None;
+                        self.select(&id);
+                        self.toast(format!("Imported the modpack {name}"), false);
+                    }
+                    Err(e) => self.toast(format!("Couldn't import the modpack: {e}"), true),
                 }
             }
             Msg::ShortcutCreated(result) => match result {
@@ -975,16 +1154,6 @@ impl App {
                 errors,
             } => self.files_added(inst, added, errors),
             Msg::Head { uuid, icon } => self.set_head(uuid, &icon),
-            Msg::SkinUploaded { uuid, result } => {
-                self.skin_uploading = None;
-                match result {
-                    Ok(icon) => {
-                        self.toast("Skin changed", false);
-                        self.set_head(uuid, &icon);
-                    }
-                    Err(e) => self.toast(e, true),
-                }
-            }
             Msg::Updates { inst, result } => {
                 self.update_busy.remove(&inst);
                 match result {
@@ -1017,6 +1186,10 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
+            Msg::BedrockList { kind, result } => self.bedrock_listed(kind, result),
+            Msg::BedrockImported { added, errors } => self.bedrock_imported(added, errors),
+            Msg::BedrockStarted(result) => self.bedrock_started(result, ctx),
+            Msg::BedrockLatest(result) => self.bedrock_latest(result),
             Msg::Exited { run, result } => {
                 let Some(s) = self.sessions.iter_mut().find(|s| s.run == run) else {
                     return;
@@ -1078,6 +1251,16 @@ impl App {
                 } else {
                     View::Settings(SettingsPage::Launcher)
                 };
+            }
+            if let Some((name, progress)) = &self.importing {
+                ui.separator();
+                let fraction = progress.fraction();
+                ui.add(
+                    egui::ProgressBar::new(fraction.unwrap_or(0.0))
+                        .text(format!("Importing {name}: {}", progress.label()))
+                        .animate(fraction.is_none())
+                        .desired_width(340.0),
+                );
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1155,6 +1338,7 @@ impl App {
             .auto_shrink(false)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
+                bedrock::list_entry(self, ui);
                 for (group, list) in &groups {
                     let collapsed = group
                         .as_ref()
@@ -1256,7 +1440,7 @@ impl App {
                         });
                     }
                 }
-                if self.instances.is_empty() {
+                if self.instances.is_empty() && self.bedrock.version.is_none() {
                     ui.add_space(20.0);
                     ui.label(RichText::new("  No instances yet.").color(theme::DIM_TEXT));
                 }
@@ -1335,49 +1519,12 @@ impl App {
     }
 
     fn list_row(&mut self, ui: &mut egui::Ui, inst: &Instance) -> egui::Response {
-        let (rect, resp) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), 42.0),
-            egui::Sense::click_and_drag(),
-        );
         let selected =
             self.selected.as_deref() == Some(inst.id.as_str()) && self.view == View::Instance;
-        let painter = ui.painter_at(rect);
-        if selected {
-            painter.rect_filled(rect, 2.0, theme::HIGHLIGHT);
-        } else if resp.hovered() {
-            painter.rect_filled(rect, 2.0, Color32::from_white_alpha(12));
-        }
-        let icon = egui::Rect::from_min_size(
-            rect.left_top() + egui::vec2(6.0, 5.0),
-            egui::vec2(32.0, 32.0),
-        );
         let tex = self.icons.get(ui.ctx(), &inst.cfg.icon);
-        painter.image(
-            tex,
-            icon,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
-        let (main, dim) = if selected {
-            (Color32::BLACK, Color32::from_gray(40))
-        } else {
-            (theme::TEXT, theme::DIM_TEXT)
-        };
-        let x = icon.right() + 8.0;
-        painter.text(
-            egui::pos2(x, rect.top() + 13.0),
-            egui::Align2::LEFT_CENTER,
-            &inst.cfg.name,
-            egui::FontId::proportional(14.0),
-            main,
-        );
-        painter.text(
-            egui::pos2(x, rect.top() + 30.0),
-            egui::Align2::LEFT_CENTER,
-            format!("{}  {}", inst.cfg.game_version, inst.cfg.loader.label()),
-            egui::FontId::proportional(11.5),
-            dim,
-        );
+        let subtitle = format!("{}  {}", inst.cfg.game_version, inst.cfg.loader.label());
+        let resp = instance_row(ui, selected, tex, &inst.cfg.name, &subtitle, egui::Sense::click_and_drag());
+        let (rect, painter) = (resp.rect, ui.painter_at(resp.rect));
         let running = self.running_count(&inst.id);
         if running > 0 {
             let badge = if running == 1 {
@@ -1493,6 +1640,28 @@ impl App {
         }
         ctx.request_repaint_after(Duration::from_millis(500));
     }
+}
+
+/// A row of the instance list: icon, name, and a second line below the name.
+pub fn instance_row(ui: &mut egui::Ui, selected: bool, tex: egui::TextureId, title: &str, subtitle: &str, sense: egui::Sense) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 42.0), sense);
+    let painter = ui.painter_at(rect);
+    if selected {
+        painter.rect_filled(rect, 2.0, theme::HIGHLIGHT);
+    } else if resp.hovered() {
+        painter.rect_filled(rect, 2.0, Color32::from_white_alpha(12));
+    }
+    let icon = egui::Rect::from_min_size(rect.left_top() + egui::vec2(6.0, 5.0), egui::vec2(32.0, 32.0));
+    painter.image(tex, icon, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+    let (main, dim) = if selected {
+        (Color32::BLACK, Color32::from_gray(40))
+    } else {
+        (theme::TEXT, theme::DIM_TEXT)
+    };
+    let x = icon.right() + 8.0;
+    painter.text(egui::pos2(x, rect.top() + 13.0), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(14.0), main);
+    painter.text(egui::pos2(x, rect.top() + 30.0), egui::Align2::LEFT_CENTER, subtitle, egui::FontId::proportional(11.5), dim);
+    resp
 }
 
 /// Drag-and-drop payload: the id of an instance being dragged to another group.
@@ -1639,7 +1808,7 @@ impl App {
         self.save_changes();
         // Only a launch that is still preparing (progress bar) needs timed redraws; running
         // games trigger redraws through their log output.
-        if self.sessions.iter().any(|s| s.running && s.pid.is_none()) {
+        if self.sessions.iter().any(|s| s.running && s.pid.is_none()) || self.importing.is_some() {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
         let now = std::time::Instant::now();
@@ -1675,6 +1844,7 @@ impl App {
             View::Settings(page) => settings::show(self, ui, page),
             View::Instance => edit::show(self, ui),
             View::AddInstance => add::show(self, ui),
+            View::Bedrock => bedrock::show(self, ui),
         });
         dialogs::show(self, &ctx);
         self.handle_dropped_files(&ctx);

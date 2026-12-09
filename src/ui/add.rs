@@ -78,13 +78,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .adding
         .take()
         .expect("the Add Instance page is opened with its form");
+    let mut import = None;
     ui.horizontal(|ui| {
         ui.label(RichText::new("➕").size(30.0));
         ui.vertical(|ui| {
             ui.add_space(4.0);
             ui.label(RichText::new("New instance").size(19.0).strong());
         });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Import .mrpack...").on_hover_text("Make an instance from a Modrinth modpack").clicked() {
+                import = crate::sysdialog::pick_file("Import a Modrinth modpack", Some(("Modrinth modpack", &["mrpack"])));
+            }
+        });
     });
+    if let Some(file) = import {
+        app.import_modpack(file);
+    }
     ui.separator();
     if form(app, ui, &mut ni) {
         app.adding = Some(ni);

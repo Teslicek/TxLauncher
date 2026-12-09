@@ -6,22 +6,15 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
 
-/// Data root. Order: LAUNCHER_HOME env var, `portable.txt` next to the exe, then %APPDATA%\TxLauncher.
+/// Data root: the exe's folder, so the launcher and everything it keeps move together.
+/// LAUNCHER_HOME points tests and previews at another folder.
 pub fn root() -> &'static Path {
     ROOT.get_or_init(|| {
         if let Some(p) = std::env::var_os("LAUNCHER_HOME") {
             return PathBuf::from(p);
         }
-        if let Some(dir) = std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(Path::to_path_buf))
-            && dir.join("portable.txt").exists()
-        {
-            return dir;
-        }
-        data_dir()
-            .map(|d| d.join(APP_NAME))
-            .unwrap_or_else(|| PathBuf::from(APP_NAME))
+        let exe = std::env::current_exe().expect("Windows knows the path of the running exe");
+        exe.parent().expect("the exe is in a folder").to_path_buf()
     })
 }
 

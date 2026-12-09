@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod accounts;
+mod bedrock;
 mod config;
 mod fabric;
 mod fonts;
@@ -12,11 +13,14 @@ mod launch;
 mod modrinth;
 mod mods;
 mod mojang;
+mod mrpack;
 mod nbt;
 mod net;
 mod packs;
 mod paths;
 mod prism;
+#[cfg(windows)]
+mod registry;
 mod servers;
 mod shortcut;
 mod skin;

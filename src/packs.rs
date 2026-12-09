@@ -312,7 +312,7 @@ pub fn classify(path: &Path) -> Option<Kind> {
 }
 
 /// A free name in `dir` based on `name`: "name", "name (2)", ...
-fn unique(dir: &Path, name: &str) -> PathBuf {
+pub fn unique(dir: &Path, name: &str) -> PathBuf {
     let mut p = dir.join(name);
     let mut n = 2;
     while p.exists() {
@@ -383,30 +383,12 @@ fn extract_world(src: &Path, saves: &Path) -> Result<String> {
     } else {
         root.trim_end_matches('/').to_string()
     };
+    // The folder's name comes from the zip: "..\..\x" or "C:" would put the world elsewhere.
+    if crate::zipread::safe_relative(&folder).is_none_or(|p| p.components().count() != 1) {
+        bail!("the world's folder in this zip, \"{folder}\", isn't a plain folder name");
+    }
     let dest = unique(saves, &folder);
-    let result = (|| {
-        for i in 0..zip.entries.len() {
-            let e = &zip.entries[i];
-            let Some(rel) = e.name.strip_prefix(root.as_str()) else {
-                continue;
-            };
-            if rel.is_empty() || e.is_dir() {
-                continue;
-            }
-            let Some(safe) = crate::zipread::safe_relative(rel) else {
-                continue;
-            };
-            let out = dest.join(safe);
-            if let Some(p) = out.parent() {
-                std::fs::create_dir_all(p)?;
-            }
-            let mut f = std::io::BufWriter::new(std::fs::File::create(&out)?);
-            zip.extract(i, &mut f, 4 << 30)?;
-            std::io::Write::flush(&mut f)?;
-        }
-        anyhow::Ok(())
-    })();
-    if let Err(e) = result {
+    if let Err(e) = zip.extract_dir(&root, &dest) {
         let _ = std::fs::remove_dir_all(&dest);
         return Err(e.context("unpacking the world failed"));
     }
@@ -554,6 +536,17 @@ mod tests {
         assert!(!packs[0].enabled);
         delete(&packs[0]).unwrap();
         assert!(list(&game.join("resourcepacks"), Kind::ResourcePacks).is_empty());
+
+        // A zipped world names its own folder; one that climbs out of saves is refused.
+        let level = level_dat();
+        let zipped = incoming.join("Zipped.zip");
+        std::fs::write(&zipped, crate::zipread::stored_zip(&[("Nice World/level.dat", &level)])).unwrap();
+        assert_eq!(add(&game, Kind::Worlds, &zipped).unwrap(), "Nice World");
+        let evil = incoming.join("Evil.zip");
+        let files: [(&str, &[u8]); 2] = [(r"..\..\escaped/level.dat", &level), (r"..\..\escaped/x.txt", b"x")];
+        std::fs::write(&evil, crate::zipread::stored_zip(&files)).unwrap();
+        assert!(add(&game, Kind::Worlds, &evil).is_err());
+        assert!(!root.join("escaped").exists() && !game.join("escaped").exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

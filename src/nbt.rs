@@ -1,5 +1,5 @@
 //! Minecraft's NBT format, read into a tree and written back unchanged apart from edits:
-//! level.dat (gzipped) and servers.dat (plain).
+//! level.dat (gzipped) and servers.dat (plain). Bedrock's little-endian NBT is only read.
 
 use anyhow::{Context, Result, bail};
 
@@ -52,7 +52,16 @@ pub fn get<'a>(compound: &'a Compound, name: &str) -> Option<&'a Tag> {
 
 /// Reads an uncompressed file: one named root compound.
 pub fn read(bytes: &[u8]) -> Result<Compound> {
-    let mut r = Reader { b: bytes, pos: 0 };
+    read_root(bytes, false)
+}
+
+/// Reads Bedrock's little-endian NBT, as in its level.dat after the 8-byte header.
+pub fn read_le(bytes: &[u8]) -> Result<Compound> {
+    read_root(bytes, true)
+}
+
+fn read_root(bytes: &[u8], le: bool) -> Result<Compound> {
+    let mut r = Reader { b: bytes, pos: 0, le };
     if r.u8()? != 10 {
         bail!("the file doesn't start with a compound");
     }
@@ -75,6 +84,8 @@ pub fn write(root: &Compound) -> Vec<u8> {
 struct Reader<'a> {
     b: &'a [u8],
     pos: usize,
+    /// Bedrock's byte order.
+    le: bool,
 }
 
 impl Reader<'_> {
@@ -87,16 +98,21 @@ impl Reader<'_> {
     fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
         Ok(self.take(N)?.try_into().expect("take returns N bytes"))
     }
+    /// A number in the file's byte order.
+    fn num<const N: usize, T>(&mut self, be: fn([u8; N]) -> T, le: fn([u8; N]) -> T) -> Result<T> {
+        let bytes = self.array()?;
+        Ok(if self.le { le(bytes) } else { be(bytes) })
+    }
     fn u8(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
     }
     fn len(&mut self) -> Result<usize> {
-        let n = i32::from_be_bytes(self.array()?);
+        let n = self.num(i32::from_be_bytes, i32::from_le_bytes)?;
         usize::try_from(n).with_context(|| format!("negative length {n}"))
     }
     fn string(&mut self) -> Result<String> {
-        let len = u16::from_be_bytes(self.array()?) as usize;
-        Ok(String::from_utf8_lossy(self.take(len)?).into_owned())
+        let len = self.num(u16::from_be_bytes, u16::from_le_bytes)? as usize;
+        Ok(from_java_utf8(self.take(len)?))
     }
     fn compound(&mut self, depth: usize) -> Result<Compound> {
         let mut out = Vec::new();
@@ -115,11 +131,11 @@ impl Reader<'_> {
         }
         Ok(match id {
             1 => Tag::Byte(self.u8()? as i8),
-            2 => Tag::Short(i16::from_be_bytes(self.array()?)),
-            3 => Tag::Int(i32::from_be_bytes(self.array()?)),
-            4 => Tag::Long(i64::from_be_bytes(self.array()?)),
-            5 => Tag::Float(f32::from_be_bytes(self.array()?)),
-            6 => Tag::Double(f64::from_be_bytes(self.array()?)),
+            2 => Tag::Short(self.num(i16::from_be_bytes, i16::from_le_bytes)?),
+            3 => Tag::Int(self.num(i32::from_be_bytes, i32::from_le_bytes)?),
+            4 => Tag::Long(self.num(i64::from_be_bytes, i64::from_le_bytes)?),
+            5 => Tag::Float(self.num(f32::from_be_bytes, f32::from_le_bytes)?),
+            6 => Tag::Double(self.num(f64::from_be_bytes, f64::from_le_bytes)?),
             7 => {
                 let n = self.len()?;
                 Tag::ByteArray(self.take(n)?.iter().map(|&b| b as i8).collect())
@@ -140,22 +156,61 @@ impl Reader<'_> {
             10 => Tag::Compound(self.compound(depth)?),
             11 => {
                 let n = self.len()?;
-                let bytes = self.take(n.checked_mul(4).context("length overflow")?)?;
-                Tag::IntArray(bytes.chunks_exact(4).map(|c| i32::from_be_bytes(c.try_into().unwrap())).collect())
+                if n > (self.b.len() - self.pos) / 4 {
+                    bail!("an int array claims {n} values");
+                }
+                Tag::IntArray((0..n).map(|_| self.num(i32::from_be_bytes, i32::from_le_bytes)).collect::<Result<_>>()?)
             }
             12 => {
                 let n = self.len()?;
-                let bytes = self.take(n.checked_mul(8).context("length overflow")?)?;
-                Tag::LongArray(bytes.chunks_exact(8).map(|c| i64::from_be_bytes(c.try_into().unwrap())).collect())
+                if n > (self.b.len() - self.pos) / 8 {
+                    bail!("a long array claims {n} values");
+                }
+                Tag::LongArray((0..n).map(|_| self.num(i64::from_be_bytes, i64::from_le_bytes)).collect::<Result<_>>()?)
             }
             _ => bail!("unknown tag type {id}"),
         })
     }
 }
 
+/// NBT strings are Java's modified UTF-8: NUL is C0 80, and a character outside the BMP (an
+/// emoji in a server's name) is its two UTF-16 surrogates, three bytes each. Text that is
+/// already plain UTF-8 is taken as it is; anything damaged becomes U+FFFD.
+fn from_java_utf8(b: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(b) {
+        return s.to_owned();
+    }
+    let cont = |i: usize| b.get(i).filter(|&&c| c & 0xC0 == 0x80).map(|&c| u16::from(c & 0x3F));
+    let mut units = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let c = u16::from(b[i]);
+        let (unit, n) = match (b[i], cont(i + 1), cont(i + 2)) {
+            (0x00..=0x7F, ..) => (c, 1),
+            (0xC0..=0xDF, Some(c1), _) => (((c & 0x1F) << 6) | c1, 2),
+            (0xE0..=0xEF, Some(c1), Some(c2)) => (((c & 0x0F) << 12) | (c1 << 6) | c2, 3),
+            _ => (0xFFFD, 1),
+        };
+        units.push(unit);
+        i += n;
+    }
+    String::from_utf16_lossy(&units)
+}
+
 fn put_string(out: &mut Vec<u8>, s: &str) {
-    // Longer strings don't fit the format; Minecraft never writes them.
-    let bytes = &s.as_bytes()[..s.len().min(u16::MAX as usize)];
+    let mut bytes = Vec::with_capacity(s.len());
+    for u in s.encode_utf16() {
+        match u {
+            0x01..=0x7F => bytes.push(u as u8),
+            0x00 | 0x80..=0x7FF => bytes.extend([0xC0 | (u >> 6) as u8, 0x80 | (u & 0x3F) as u8]),
+            _ => bytes.extend([0xE0 | (u >> 12) as u8, 0x80 | ((u >> 6) & 0x3F) as u8, 0x80 | (u & 0x3F) as u8]),
+        }
+    }
+    // Longer strings don't fit the format; Minecraft never writes them. Cut before a character.
+    if bytes.len() > u16::MAX as usize {
+        let end = (0..=u16::MAX as usize).rev().find(|&i| bytes[i] & 0xC0 != 0x80).unwrap_or(0);
+        bytes.truncate(end);
+    }
     out.extend((bytes.len() as u16).to_be_bytes());
     out.extend(bytes);
 }
@@ -222,6 +277,44 @@ mod tests {
         let bytes = write(&root);
         assert_eq!(read(&bytes).unwrap(), root);
         assert_eq!(get(&root, "i"), Some(&Tag::Int(-70000)));
+    }
+
+    /// Strings as Java writes them: an emoji is two 3-byte surrogates, NUL is C0 80.
+    #[test]
+    fn java_strings() {
+        let java = [0xED, 0xA0, 0xBD, 0xED, 0xB4, 0xA5, b' ', b'S', 0xC0, 0x80, 0xC3, 0xA9];
+        let mut bytes = vec![10, 0, 0, 8, 0, 4, b'n', b'a', b'm', b'e', 0, java.len() as u8];
+        bytes.extend(java);
+        bytes.push(0);
+        let root = read(&bytes).unwrap();
+        assert_eq!(get(&root, "name"), Some(&Tag::String("\u{1F525} S\0é".into())));
+        assert_eq!(write(&root), bytes, "written back byte for byte");
+        // Plain UTF-8 from other tools reads as it is.
+        assert_eq!(from_java_utf8("\u{1F525}".as_bytes()), "\u{1F525}");
+        assert_eq!(from_java_utf8(&[b'a', 0xE0, b'b']), "a\u{FFFD}b");
+    }
+
+    /// Bedrock writes the same tags little-endian, with plain UTF-8 strings.
+    #[test]
+    fn reads_little_endian() {
+        let mut bytes = vec![10, 0, 0];
+        bytes.extend([4, 10, 0]);
+        bytes.extend(b"LastPlayed");
+        bytes.extend(1_700_000_000i64.to_le_bytes());
+        bytes.extend([8, 9, 0]);
+        bytes.extend(b"LevelName");
+        bytes.extend(5u16.to_le_bytes());
+        bytes.extend("Wörl".as_bytes());
+        bytes.extend([11, 1, 0, b'a']);
+        bytes.extend(2i32.to_le_bytes());
+        bytes.extend(7i32.to_le_bytes());
+        bytes.extend((-1i32).to_le_bytes());
+        bytes.push(0);
+        let root = read_le(&bytes).unwrap();
+        assert_eq!(get(&root, "LastPlayed"), Some(&Tag::Long(1_700_000_000)));
+        assert_eq!(get(&root, "LevelName"), Some(&Tag::String("Wörl".into())));
+        assert_eq!(get(&root, "a"), Some(&Tag::IntArray(vec![7, -1])));
+        assert!(read(&bytes).is_err(), "not big-endian NBT");
     }
 
     #[test]
