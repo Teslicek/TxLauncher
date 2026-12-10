@@ -231,6 +231,19 @@ fn open(target: &std::ffi::OsStr) {
         .spawn();
 }
 
+/// Windows' System32 folder. Programs that ship with Windows are started by their full path:
+/// by bare name, Windows looks in the launcher's own folder first, where anyone who can put a
+/// file there could plant a tasklist.exe.
+#[cfg(windows)]
+pub fn system32() -> std::path::PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    assert!(len > 0 && len < buf.len(), "Windows didn't name its System32 folder");
+    std::ffi::OsString::from_wide(&buf[..len]).into()
+}
+
 /// Seconds since 1970.
 pub fn unix_now() -> i64 {
     std::time::SystemTime::now()

@@ -1,0 +1,4 @@
+# The C runtime is linked into the exe. It then starts on a PC without the Visual C++ runtime,
+# and no VCRUNTIME140.dll is loaded from the folder the exe is in.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

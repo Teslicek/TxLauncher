@@ -22,11 +22,14 @@ pub fn accounts_file(cfg: &Config) -> Option<PathBuf> {
 
 /// Whether Prism Launcher is open.
 pub fn running() -> Result<bool> {
-    let mut cmd = if cfg!(windows) {
-        let mut c = std::process::Command::new("tasklist");
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = std::process::Command::new(crate::util::system32().join("tasklist.exe"));
         c.args(["/FI", "IMAGENAME eq prismlauncher.exe", "/FO", "CSV", "/NH"]);
         c
-    } else {
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
         let mut c = std::process::Command::new("pgrep");
         c.args(["-x", "prismlauncher"]);
         c

@@ -34,7 +34,23 @@ mod zipread;
 
 use anyhow::{Context, Result};
 
+/// DLLs that Windows loads by name from here on come from System32 only, never from the exe's
+/// own folder, where a planted one would run inside the launcher. The DLLs the exe imports are
+/// covered by the linker flag in build.rs.
+#[cfg(windows)]
+fn load_system_dlls_only() {
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
+
+    if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) } == 0 {
+        let e = std::io::Error::last_os_error();
+        sysdialog::error_box(paths::APP_NAME, &format!("Windows refused to limit where DLLs are loaded from:\n\n{e}"));
+        std::process::exit(1);
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    load_system_dlls_only();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(pos) = args.iter().position(|a| a == "--launch") {
         let name = args.get(pos + 1).cloned().unwrap_or_default();

@@ -21,6 +21,10 @@ fn main() {
     if !msvc {
         panic!("the exe icon is only set up for the MSVC toolchain (it passes a .res file to link.exe)");
     }
+    // LOAD_LIBRARY_SEARCH_SYSTEM32 for the DLLs the exe imports: Windows otherwise looks for
+    // uxtheme.dll, dwmapi.dll, winhttp.dll and bcryptprimitives.dll in the exe's own folder first,
+    // and a file planted there (the Downloads folder, a repacked zip) would run inside the launcher.
+    println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     let ico = std::fs::read(ico_path).expect("reading assets/txlauncher.ico");
     let res = Path::new(&std::env::var("OUT_DIR").unwrap()).join("icon.res");
     std::fs::write(&res, resource_file(&ico)).expect("writing icon.res");

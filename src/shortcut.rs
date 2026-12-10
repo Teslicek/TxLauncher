@@ -133,7 +133,8 @@ mod platform {
         std::fs::write(&icon, icon_art::ico_bytes(&inst.cfg.icon)?)
             .with_context(|| format!("writing {}", icon.display()))?;
         let script = powershell_script(inst, account, exe, &icon);
-        let mut cmd = std::process::Command::new("powershell");
+        let powershell = util::system32().join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+        let mut cmd = std::process::Command::new(powershell);
         cmd.args([
             "-NoProfile",
             "-NonInteractive",
