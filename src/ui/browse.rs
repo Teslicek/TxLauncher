@@ -330,7 +330,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
         let b = &mut app.browse;
         let resp = ui.add(
             theme::text_field(&mut b.query)
-                .hint_text("Search")
+                .hint_text(theme::hint("Search"))
                 .desired_width((ui.available_width() - 80.0).clamp(120.0, 400.0)),
         );
         if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))

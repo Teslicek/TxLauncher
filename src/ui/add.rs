@@ -125,7 +125,7 @@ fn form(app: &mut App, ui: &mut egui::Ui, ni: &mut NewInstance) -> bool {
                 ui.label("Name:");
                 ui.add(
                     theme::text_field(&mut ni.name)
-                        .hint_text(ni.version.as_str())
+                        .hint_text(theme::hint(ni.version.as_str()))
                         .desired_width(480.0),
                 );
                 ui.end_row();
@@ -133,7 +133,7 @@ fn form(app: &mut App, ui: &mut egui::Ui, ni: &mut NewInstance) -> bool {
                 ui.horizontal(|ui| {
                     ui.add(
                         theme::text_field(&mut ni.group)
-                            .hint_text("No group")
+                            .hint_text(theme::hint("No group"))
                             .desired_width(380.0),
                     );
                     egui::ComboBox::from_id_salt("ni_groups")
@@ -220,7 +220,7 @@ fn form(app: &mut App, ui: &mut egui::Ui, ni: &mut NewInstance) -> bool {
                 });
             ui.add(
                 theme::text_field(&mut ni.filter)
-                    .hint_text("Search")
+                    .hint_text(theme::hint("Search"))
                     .desired_width(f32::INFINITY),
             );
         });

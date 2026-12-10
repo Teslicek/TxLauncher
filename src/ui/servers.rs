@@ -175,7 +175,7 @@ fn editor(ui: &mut egui::Ui, server: &mut Server) -> bool {
                 ui.label("Address");
                 let mut address = server.address().to_string();
                 if ui
-                    .add(theme::text_field(&mut address).hint_text("host[:port]").desired_width(320.0))
+                    .add(theme::text_field(&mut address).hint_text(theme::hint("host[:port]")).desired_width(320.0))
                     .changed()
                 {
                     server.set_address(&address);

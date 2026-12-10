@@ -177,7 +177,7 @@ fn java_page(app: &mut App, ui: &mut egui::Ui) {
                 changed |= ui
                     .add(
                         theme::text_field(&mut app.cfg.jvm_args)
-                            .hint_text("for example -XX:+UseG1GC")
+                            .hint_text(theme::hint("for example -XX:+UseG1GC"))
                             .desired_width(420.0),
                     )
                     .changed();
@@ -311,7 +311,7 @@ fn accounts_page(app: &mut App, ui: &mut egui::Ui) {
                 action = Some("ms");
             }
             ui.add_space(4.0);
-            ui.add(theme::text_field(&mut app.offline_name).hint_text("Offline username"));
+            ui.add(theme::text_field(&mut app.offline_name).hint_text(theme::hint("Offline username")));
             let offline_ok = accounts::valid_offline_name(app.offline_name.trim());
             if !app.offline_name.is_empty() && !offline_ok {
                 ui.label(
@@ -419,7 +419,7 @@ fn accounts_page(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(10.0);
         ui.label(RichText::new("Microsoft client ID").strong());
         if ui
-            .add(theme::text_field(&mut app.cfg.msa_client_id).hint_text("Azure application (client) ID").desired_width(360.0))
+            .add(theme::text_field(&mut app.cfg.msa_client_id).hint_text(theme::hint("Azure application (client) ID")).desired_width(360.0))
             .changed()
         {
             app.save_config();

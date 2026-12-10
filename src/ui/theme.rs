@@ -11,6 +11,7 @@ pub const HIGHLIGHT: Color32 = Color32::from_rgb(150, 219, 89);
 pub const BORDER: Color32 = Color32::from_rgb(24, 24, 24);
 pub const TEXT: Color32 = Color32::WHITE;
 pub const DIM_TEXT: Color32 = Color32::from_rgb(160, 160, 160);
+pub const HINT_TEXT: Color32 = Color32::from_rgb(128, 128, 128);
 
 pub fn apply(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
@@ -91,6 +92,13 @@ pub fn text_field(text: &mut dyn egui::TextBuffer) -> egui::TextEdit<'_> {
     egui::TextEdit::singleline(text)
         .min_size(egui::vec2(0.0, BUTTON_HEIGHT))
         .vertical_align(egui::Align::Center)
+}
+
+/// What an empty field shows in place of text ("Search", the name an instance gets when none is
+/// typed), in grey so it doesn't read as something typed. egui greys hints by itself, but only
+/// text without a colour, and `apply` gives all text one.
+pub fn hint(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).color(HINT_TEXT)
 }
 
 /// Side of a check box.

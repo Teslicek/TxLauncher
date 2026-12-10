@@ -1594,7 +1594,7 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
                     ui.label("JVM arguments");
                     ui.add(
                         theme::text_field(&mut cfg.jvm_args)
-                            .hint_text("for example -XX:+UseG1GC")
+                            .hint_text(theme::hint("for example -XX:+UseG1GC"))
                             .desired_width(420.0),
                     );
                     ui.end_row();
@@ -1631,7 +1631,7 @@ fn settings_page(app: &mut App, ui: &mut egui::Ui, inst: &Instance) {
                 ui.label("Join server on launch:");
                 ui.add(
                     theme::text_field(&mut cfg.join_server)
-                        .hint_text("host[:port]")
+                        .hint_text(theme::hint("host[:port]"))
                         .desired_width(260.0),
                 );
             });

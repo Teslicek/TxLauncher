@@ -491,7 +491,7 @@ fn profile_dialog(app: &mut App, ctx: &egui::Context, p: &mut ProfileEdit) -> bo
                             return;
                         }
                         ui.horizontal(|ui| {
-                            if ui.add(theme::text_field(&mut p.new_name).hint_text("New name").desired_width(150.0)).changed() {
+                            if ui.add(theme::text_field(&mut p.new_name).hint_text(theme::hint("New name")).desired_width(150.0)).changed() {
                                 p.confirm = false;
                             }
                             let name = p.new_name.trim().to_string();
@@ -986,7 +986,7 @@ fn change_group(app: &mut App, ctx: &egui::Context, inst: &str, group: &mut Stri
         ui.label("Enter a new group name, pick an existing one, or leave empty for no group:");
         let r = ui.add(
             theme::text_field(group)
-                .hint_text("No group")
+                .hint_text(theme::hint("No group"))
                 .desired_width(f32::INFINITY),
         );
         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
