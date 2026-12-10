@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use serde::{Serialize, de::DeserializeOwned};
+use crate::json::{self, FromJson, ToJson};
 use std::io::Read;
 use std::path::Path;
 
@@ -58,14 +58,14 @@ pub fn maven_key(name: &str) -> String {
     }
 }
 
-pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+pub fn read_json<T: FromJson>(path: &Path) -> Result<T> {
     let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    serde_json::from_slice(&data).with_context(|| format!("parsing {}", path.display()))
+    json::from_slice(&data).with_context(|| format!("parsing {}", path.display()))
 }
 
 /// Reads a settings file. A missing file gives the default. A damaged one is renamed to
 /// `<file>.broken-<time>` (so it isn't overwritten on the next save) and a warning is returned.
-pub fn load_or_default<T: DeserializeOwned + Default>(path: &Path) -> (T, Option<String>) {
+pub fn load_or_default<T: FromJson + Default>(path: &Path) -> (T, Option<String>) {
     if !path.exists() {
         return (T::default(), None);
     }
@@ -91,8 +91,8 @@ pub fn load_or_default<T: DeserializeOwned + Default>(path: &Path) -> (T, Option
     }
 }
 
-pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    write_atomic(path, &serde_json::to_vec_pretty(value)?)
+pub fn write_json<T: ToJson>(path: &Path, value: &T) -> Result<()> {
+    write_atomic(path, json::pretty(&value.to_json()).as_bytes())
 }
 
 /// Writes via a temp file + rename so a crash never leaves a half-written or empty file.

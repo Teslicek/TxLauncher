@@ -1,9 +1,9 @@
 //! Mods already in an instance's mods folder.
 
-use anyhow::Result;
-use serde::Deserialize;
+use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
+use crate::json::{self, FromJson, Value};
 use crate::util;
 
 #[derive(Clone, Debug)]
@@ -40,37 +40,61 @@ impl Icon {
     }
 }
 
-#[derive(Deserialize)]
 struct FabricModJson {
-    #[serde(default)]
     id: String,
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
     version: String,
-    #[serde(default)]
     description: String,
-    #[serde(default)]
     authors: Vec<Person>,
-    #[serde(default)]
     icon: Option<IconField>,
 }
 
+impl FromJson for FabricModJson {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            id: o.or_default("id")?,
+            name: o.optional("name")?,
+            version: o.or_default("version")?,
+            description: o.or_default("description")?,
+            authors: o.or_default("authors")?,
+            icon: o.optional("icon")?,
+        })
+    }
+}
+
 /// fabric.mod.json allows a plain name or an object with a name.
-#[derive(Deserialize)]
-#[serde(untagged)]
 enum Person {
     Name(String),
     Full { name: String },
-    Other(serde::de::IgnoredAny),
+    /// Anything else some mod wrote there.
+    Other,
+}
+
+impl FromJson for Person {
+    fn from_json(value: &Value) -> Result<Self> {
+        Ok(match (value, value.get("name")) {
+            (Value::String(name), _) => Person::Name(name.clone()),
+            (_, Some(Value::String(name))) => Person::Full { name: name.clone() },
+            _ => Person::Other,
+        })
+    }
 }
 
 /// A single path, or paths keyed by pixel size.
-#[derive(Deserialize)]
-#[serde(untagged)]
 enum IconField {
     Path(String),
     Sizes(std::collections::BTreeMap<String, String>),
+}
+
+impl FromJson for IconField {
+    fn from_json(value: &Value) -> Result<Self> {
+        match value {
+            Value::String(path) => Ok(IconField::Path(path.clone())),
+            Value::Object(_) => Ok(IconField::Sizes(FromJson::from_json(value)?)),
+            other => bail!("expected a path or paths by size, found {}", other.kind()),
+        }
+    }
 }
 
 impl IconField {
@@ -96,9 +120,9 @@ impl IconField {
 
 fn parse_fabric_meta(s: &str) -> Option<FabricModJson> {
     // Some mods put raw newlines inside strings, which strict JSON rejects.
-    serde_json::from_str(s)
+    json::from_str(s)
         .ok()
-        .or_else(|| serde_json::from_str(&s.replace(['\n', '\r'], " ")).ok())
+        .or_else(|| json::from_str(&s.replace(['\n', '\r'], " ")).ok())
 }
 
 /// fabric.mod.json and the icon it points to, both from one open of the jar.
@@ -161,7 +185,7 @@ fn entry(path: &Path) -> ModEntry {
                 .iter()
                 .filter_map(|p| match p {
                     Person::Name(n) | Person::Full { name: n } => Some(n.trim()),
-                    Person::Other(_) => None,
+                    Person::Other => None,
                 })
                 .filter(|n| !n.is_empty())
                 .collect::<Vec<_>>()

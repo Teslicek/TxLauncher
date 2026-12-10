@@ -3,19 +3,17 @@
 //! into the game folder. Format: https://support.modrinth.com/en/articles/8802351
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::instance::{Instance, InstanceConfig, Loader};
+use crate::json::{self, FromJson, Value};
 use crate::net;
 use crate::zipread::{Zip, safe_relative};
 
 /// Hosts the format allows downloads from.
 const ALLOWED_HOSTS: [&str; 4] = ["cdn.modrinth.com", "github.com", "raw.githubusercontent.com", "gitlab.com"];
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct Index {
     format_version: u32,
     game: String,
@@ -24,8 +22,19 @@ struct Index {
     dependencies: BTreeMap<String, String>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+impl FromJson for Index {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            format_version: o.field("formatVersion")?,
+            game: o.field("game")?,
+            name: o.field("name")?,
+            files: o.field("files")?,
+            dependencies: o.field("dependencies")?,
+        })
+    }
+}
+
 struct IndexFile {
     path: String,
     hashes: HashMap<String, String>,
@@ -34,9 +43,27 @@ struct IndexFile {
     file_size: u64,
 }
 
-#[derive(Deserialize)]
+impl FromJson for IndexFile {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            path: o.field("path")?,
+            hashes: o.field("hashes")?,
+            env: o.optional("env")?,
+            downloads: o.field("downloads")?,
+            file_size: o.field("fileSize")?,
+        })
+    }
+}
+
 struct Env {
     client: String,
+}
+
+impl FromJson for Env {
+    fn from_json(value: &Value) -> Result<Self> {
+        Ok(Self { client: value.object()?.field("client")? })
+    }
 }
 
 /// A modpack's contents, checked and ready to install.
@@ -68,7 +95,7 @@ pub fn read(path: &Path) -> Result<Pack> {
 }
 
 fn parse(index: &[u8]) -> Result<Pack> {
-    let index: Index = serde_json::from_slice(index).context("reading modrinth.index.json")?;
+    let index: Index = json::from_slice(index).context("reading modrinth.index.json")?;
     if index.format_version != 1 {
         bail!("the modpack uses format version {}; only version 1 exists so far", index.format_version);
     }
@@ -211,15 +238,24 @@ mod tests {
         unsafe { std::env::set_var("LAUNCHER_HOME", &home) };
         let versions = crate::modrinth::project_versions("modmenu", "1.21.4", Some("fabric")).unwrap();
         let file = versions[0].files.iter().find(|f| f.primary).unwrap_or(&versions[0].files[0]);
-        let index = serde_json::json!({
-            "formatVersion": 1, "game": "minecraft", "versionId": "1", "name": "Test Pack",
-            "files": [{
-                "path": format!("mods/{}", file.filename),
-                "hashes": file.hashes, "downloads": [file.url], "fileSize": file.size,
-            }],
-            "dependencies": { "minecraft": "1.21.4", "fabric-loader": "0.16.10" },
-        });
-        let index = serde_json::to_vec(&index).unwrap();
+        let index = json::object([
+            ("formatVersion", 1u32.into()),
+            ("game", "minecraft".into()),
+            ("versionId", "1".into()),
+            ("name", "Test Pack".into()),
+            (
+                "files",
+                json::array([json::object([
+                    ("path", format!("mods/{}", file.filename).into()),
+                    ("hashes", json::object(file.hashes.iter().map(|(name, hash)| (name.as_str(), hash.into())))),
+                    ("downloads", json::array([&file.url])),
+                    ("fileSize", file.size.into()),
+                ])]),
+            ),
+            ("dependencies", json::object([("minecraft", "1.21.4".into()), ("fabric-loader", "0.16.10".into())])),
+        ])
+        .to_string()
+        .into_bytes();
         let zip = crate::zipread::stored_zip(&[
             ("modrinth.index.json", &index),
             ("overrides/config/test.txt", b"shared"),

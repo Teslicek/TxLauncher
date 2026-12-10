@@ -1,14 +1,35 @@
 use anyhow::{Result, bail};
-use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+use crate::json::{self, FromJson, ToJson, Value};
 use crate::{paths, util};
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(tag = "type", rename_all = "lowercase")]
+/// In instance.json an object whose "type" is "vanilla" or "fabric".
+#[derive(Clone, Debug, PartialEq)]
 pub enum Loader {
     Vanilla,
     Fabric { version: String },
+}
+
+impl FromJson for Loader {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+
+        match o.field::<String>("type")?.as_str() {
+            "vanilla" => Ok(Loader::Vanilla),
+            "fabric" => Ok(Loader::Fabric { version: o.field("version")? }),
+            other => bail!("unknown loader \"{other}\""),
+        }
+    }
+}
+
+impl ToJson for Loader {
+    fn to_json(&self) -> Value {
+        match self {
+            Loader::Vanilla => json::object([("type", "vanilla".into())]),
+            Loader::Fabric { version } => json::object([("type", "fabric".into()), ("version", version.to_json())]),
+        }
+    }
 }
 
 impl Loader {
@@ -20,8 +41,8 @@ impl Loader {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(default)]
+/// Settings missing from instance.json take their default.
+#[derive(Clone, Debug, PartialEq)]
 pub struct InstanceConfig {
     pub name: String,
     pub game_version: String,
@@ -57,6 +78,46 @@ impl Default for InstanceConfig {
             icon: "grass".into(),
             group: None,
         }
+    }
+}
+
+impl FromJson for InstanceConfig {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        let d = InstanceConfig::default();
+        Ok(Self {
+            name: o.or("name", d.name)?,
+            game_version: o.or("game_version", d.game_version)?,
+            loader: o.or("loader", d.loader)?,
+            java_path: o.or("java_path", d.java_path)?,
+            min_memory_mb: o.or("min_memory_mb", d.min_memory_mb)?,
+            max_memory_mb: o.or("max_memory_mb", d.max_memory_mb)?,
+            jvm_args: o.or("jvm_args", d.jvm_args)?,
+            width: o.or("width", d.width)?,
+            height: o.or("height", d.height)?,
+            join_server: o.or("join_server", d.join_server)?,
+            icon: o.or("icon", d.icon)?,
+            group: o.or("group", d.group)?,
+        })
+    }
+}
+
+impl ToJson for InstanceConfig {
+    fn to_json(&self) -> Value {
+        json::object([
+            ("name", self.name.to_json()),
+            ("game_version", self.game_version.to_json()),
+            ("loader", self.loader.to_json()),
+            ("java_path", self.java_path.to_json()),
+            ("min_memory_mb", self.min_memory_mb.to_json()),
+            ("max_memory_mb", self.max_memory_mb.to_json()),
+            ("jvm_args", self.jvm_args.to_json()),
+            ("width", self.width.to_json()),
+            ("height", self.height.to_json()),
+            ("join_server", self.join_server.to_json()),
+            ("icon", self.icon.to_json()),
+            ("group", self.group.to_json()),
+        ])
     }
 }
 
@@ -270,6 +331,50 @@ impl CopyParts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// instance.json keeps its layout, reads back the same, and settings it lacks take their default.
+    #[test]
+    fn instance_file_round_trip() {
+        let cfg = InstanceConfig {
+            name: "Pack".into(),
+            game_version: "1.21.4".into(),
+            loader: Loader::Fabric { version: "0.16.10".into() },
+            java_path: Some(PathBuf::from(r"C:\java\bin\javaw.exe")),
+            max_memory_mb: Some(6144),
+            jvm_args: "-XX:+UseZGC".into(),
+            group: Some("Mods".into()),
+            ..Default::default()
+        };
+        let text = json::pretty(&cfg.to_json());
+        assert_eq!(
+            text,
+            r#"{
+  "name": "Pack",
+  "game_version": "1.21.4",
+  "loader": {
+    "type": "fabric",
+    "version": "0.16.10"
+  },
+  "java_path": "C:\\java\\bin\\javaw.exe",
+  "min_memory_mb": null,
+  "max_memory_mb": 6144,
+  "jvm_args": "-XX:+UseZGC",
+  "width": null,
+  "height": null,
+  "join_server": "",
+  "icon": "grass",
+  "group": "Mods"
+}"#
+        );
+        assert_eq!(json::from_str::<InstanceConfig>(&text).unwrap(), cfg);
+        let sparse: InstanceConfig = json::from_str(r#"{"name":"Old","game_version":"1.8.9","unknown":1}"#).unwrap();
+        assert_eq!(sparse, InstanceConfig { name: "Old".into(), game_version: "1.8.9".into(), ..Default::default() });
+        assert_eq!(json::from_str::<InstanceConfig>(r#"{"loader":{"type":"vanilla"}}"#).unwrap().loader, Loader::Vanilla);
+        assert!(json::from_str::<InstanceConfig>(r#"{"loader":{"type":"forge"}}"#).is_err());
+        assert!(json::from_str::<InstanceConfig>(r#"{"loader":{"type":"fabric"}}"#).is_err(), "Fabric without a version");
+        assert!(json::from_str::<InstanceConfig>(r#"{"name":null}"#).is_err(), "null isn't a name");
+        assert!(json::from_str::<InstanceConfig>(r#"{"max_memory_mb":"4096"}"#).is_err());
+    }
 
     #[test]
     fn copy_parts() {

@@ -2,11 +2,11 @@
 //! the skin, the cape and the name.
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::icon_art::Rgba;
+use crate::json::{self, FromJson, Value};
 use crate::mods::Icon;
 use crate::net::{self, Body};
 use crate::paths;
@@ -91,32 +91,60 @@ pub fn default_head() -> Icon {
     Icon { size: [8, 8], rgba }
 }
 
-#[derive(Deserialize)]
 struct SessionProfile {
-    #[serde(default)]
     properties: Vec<Property>,
 }
 
-#[derive(Deserialize)]
+impl FromJson for SessionProfile {
+    fn from_json(value: &Value) -> Result<Self> {
+        Ok(Self { properties: value.object()?.or_default("properties")? })
+    }
+}
+
 struct Property {
     name: String,
     value: String,
 }
 
-#[derive(Deserialize)]
+impl FromJson for Property {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            name: o.field("name")?,
+            value: o.field("value")?,
+        })
+    }
+}
+
 struct Textures {
     textures: TextureMap,
 }
 
-#[derive(Deserialize)]
+impl FromJson for Textures {
+    fn from_json(value: &Value) -> Result<Self> {
+        Ok(Self { textures: value.object()?.field("textures")? })
+    }
+}
+
 struct TextureMap {
-    #[serde(rename = "SKIN")]
+    /// "SKIN" in the reply.
     skin: Option<Texture>,
 }
 
-#[derive(Deserialize)]
+impl FromJson for TextureMap {
+    fn from_json(value: &Value) -> Result<Self> {
+        Ok(Self { skin: value.object()?.optional("SKIN")? })
+    }
+}
+
 struct Texture {
     url: String,
+}
+
+impl FromJson for Texture {
+    fn from_json(value: &Value) -> Result<Self> {
+        Ok(Self { url: value.object()?.field("url")? })
+    }
 }
 
 /// Skin URL from Mojang's public session server; None when the player has no custom skin.
@@ -136,7 +164,7 @@ fn skin_url(uuid: &str) -> Result<Option<String>> {
         return Ok(None);
     };
     let json = crate::util::base64_decode(&p.value).context("bad textures property")?;
-    let t: Textures = serde_json::from_slice(&json)?;
+    let t: Textures = json::from_slice(&json)?;
     Ok(t.textures
         .skin
         .map(|s| s.url.replace("http://", "https://")))
@@ -212,30 +240,61 @@ pub fn check_skin_file(path: &std::path::Path) -> Result<Vec<u8>> {
 }
 
 /// The profile as its owner sees it: the name, skins and the capes they own.
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct Profile {
     pub name: String,
-    #[serde(default)]
     pub skins: Vec<ProfileSkin>,
-    #[serde(default)]
     pub capes: Vec<Cape>,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+impl FromJson for Profile {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            name: o.field("name")?,
+            skins: o.or_default("skins")?,
+            capes: o.or_default("capes")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct ProfileSkin {
     pub state: String,
     pub url: String,
     /// CLASSIC or SLIM.
-    #[serde(default)]
     pub variant: String,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+impl FromJson for ProfileSkin {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            state: o.field("state")?,
+            url: o.field("url")?,
+            variant: o.or_default("variant")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Cape {
     pub id: String,
     pub state: String,
     pub url: String,
     pub alias: String,
+}
+
+impl FromJson for Cape {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            id: o.field("id")?,
+            state: o.field("state")?,
+            url: o.field("url")?,
+            alias: o.field("alias")?,
+        })
+    }
 }
 
 impl Profile {
@@ -266,12 +325,21 @@ pub fn profile(token: &str) -> Result<Profile> {
 }
 
 /// When the name may be changed again; Minecraft allows a change once every 30 days.
-#[derive(Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug)]
 pub struct NameChange {
     pub name_change_allowed: bool,
     /// When the name was last changed, e.g. 2026-09-01T12:00:00Z; absent if never.
     pub changed_at: Option<String>,
+}
+
+impl FromJson for NameChange {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            name_change_allowed: o.field("nameChangeAllowed")?,
+            changed_at: o.optional("changedAt")?,
+        })
+    }
 }
 
 pub fn name_change(token: &str) -> Result<NameChange> {
@@ -286,11 +354,7 @@ pub fn name_available(token: &str, name: &str) -> Result<Option<String>> {
     if !crate::accounts::valid_offline_name(name) {
         return Ok(Some("A name has 3 to 16 letters, digits or _.".into()));
     }
-    #[derive(Deserialize)]
-    struct Reply {
-        status: String,
-    }
-    let reply: Reply = net::send(
+    let reply: Value = net::send(
         net::Method::Get,
         format!("{PROFILE_URL}/name/{name}/available"),
         Some(token.to_string()),
@@ -298,7 +362,8 @@ pub fn name_available(token: &str, name: &str) -> Result<Option<String>> {
     )?
     .error_for_status()?
     .json()?;
-    Ok(match reply.status.as_str() {
+    let status: String = reply.object()?.field("status")?;
+    Ok(match status.as_str() {
         "AVAILABLE" => None,
         "DUPLICATE" => Some(format!("{name} is taken.")),
         "NOT_ALLOWED" => Some(format!("Minecraft doesn't allow the name {name}.")),
@@ -316,7 +381,7 @@ pub fn change_name(token: &str, name: &str) -> Result<ProfileUpdate> {
 pub fn set_cape(token: &str, cape: Option<&str>) -> Result<ProfileUpdate> {
     let url = format!("{PROFILE_URL}/capes/active");
     let resp = match cape {
-        Some(id) => net::send(net::Method::Put, url, Some(token.to_string()), Body::Json(serde_json::json!({ "capeId": id })))?,
+        Some(id) => net::send(net::Method::Put, url, Some(token.to_string()), Body::Json(json::object([("capeId", id.into())])))?,
         None => net::send(net::Method::Delete, url, Some(token.to_string()), Body::Empty)?,
     };
     Ok(ProfileUpdate::same_skin(profile_reply(resp, "changing the cape")?))
@@ -524,6 +589,43 @@ pub fn upload(token: &str, uuid: &str, png: Vec<u8>, slim: bool) -> Result<Profi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Replies shaped like the ones Minecraft's profile and session servers send.
+    #[test]
+    fn reads_profile_replies() {
+        let profile: Profile = json::from_str(
+            r#"{"id":"9a76","name":"Steve","profileActions":{},
+                "skins":[{"id":"s1","state":"ACTIVE","url":"http://textures.minecraft.net/texture/aa","textureKey":"aa","variant":"SLIM"},
+                         {"id":"s2","state":"INACTIVE","url":"http://textures.minecraft.net/texture/bb"}],
+                "capes":[{"id":"c1","state":"ACTIVE","url":"http://textures.minecraft.net/texture/cc","alias":"Migrator"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(profile.name, "Steve");
+        let skin = profile.active_skin().unwrap();
+        assert_eq!((skin.url.as_str(), skin.variant.as_str()), ("http://textures.minecraft.net/texture/aa", "SLIM"));
+        assert_eq!(profile.skins[1].variant, "");
+        let cape = profile.active_cape().unwrap();
+        assert_eq!((cape.id.as_str(), cape.alias.as_str()), ("c1", "Migrator"));
+        let bare: Profile = json::from_str(r#"{"id":"9a76","name":"Alex"}"#).unwrap();
+        assert!(bare.skins.is_empty() && bare.capes.is_empty());
+        assert!(json::from_str::<Profile>(r#"{"name":"x","capes":[{"id":"c1","state":"ACTIVE","url":"u"}]}"#).is_err(), "a cape without alias");
+
+        let change: NameChange = json::from_str(r#"{"changedAt":"2026-09-01T12:00:00Z","createdAt":"c","nameChangeAllowed":false}"#).unwrap();
+        assert_eq!((change.name_change_allowed, change.changed_at.as_deref()), (false, Some("2026-09-01T12:00:00Z")));
+        let never: NameChange = json::from_str(r#"{"createdAt":"c","nameChangeAllowed":true}"#).unwrap();
+        assert_eq!((never.name_change_allowed, never.changed_at), (true, None));
+
+        let session: SessionProfile =
+            json::from_str(r#"{"id":"9a76","name":"Steve","properties":[{"name":"textures","value":"e30="}],"profileActions":[]}"#).unwrap();
+        assert_eq!((session.properties[0].name.as_str(), session.properties[0].value.as_str()), ("textures", "e30="));
+        assert!(json::from_str::<SessionProfile>(r#"{"id":"9a76"}"#).unwrap().properties.is_empty());
+        let textures: Textures = json::from_str(
+            r#"{"timestamp":1,"profileId":"9a76","profileName":"Steve","textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/aa","metadata":{"model":"slim"}},"CAPE":{"url":"c"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(textures.textures.skin.unwrap().url, "http://textures.minecraft.net/texture/aa");
+        assert!(json::from_str::<Textures>(r#"{"textures":{}}"#).unwrap().textures.skin.is_none());
+    }
 
     /// A skin where every pixel says where it came from: red = x, green = y.
     fn coded(height: u32) -> Rgba {

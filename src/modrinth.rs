@@ -1,9 +1,8 @@
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use crate::json::{self, FromJson, Value};
 use crate::net;
 
 const MODRINTH: &str = "https://api.modrinth.com/v2";
@@ -21,46 +20,80 @@ fn api() -> &'static str {
     MODRINTH
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct SearchResponse {
     pub hits: Vec<Hit>,
     pub total_hits: u64,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+impl FromJson for SearchResponse {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            hits: o.field("hits")?,
+            total_hits: o.field("total_hits")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Hit {
     pub project_id: String,
     pub slug: String,
     pub title: String,
     pub description: String,
     pub downloads: u64,
-    #[serde(default)]
     pub follows: u64,
-    #[serde(default)]
     pub author: String,
-    #[serde(default)]
     pub icon_url: Option<String>,
-    #[serde(default)]
     pub display_categories: Vec<String>,
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug)]
+impl FromJson for Hit {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            project_id: o.field("project_id")?,
+            slug: o.field("slug")?,
+            title: o.field("title")?,
+            description: o.field("description")?,
+            downloads: o.field("downloads")?,
+            follows: o.or_default("follows")?,
+            author: o.or_default("author")?,
+            icon_url: o.optional("icon_url")?,
+            display_categories: o.or_default("display_categories")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Version {
     pub id: String,
     pub project_id: String,
-    pub name: String,
     pub version_number: String,
     pub files: Vec<VersionFile>,
-    #[serde(default)]
     pub dependencies: Vec<Dependency>,
     /// Markdown, can be long; only project version lists carry it.
-    #[serde(default)]
     pub changelog: Option<String>,
     /// release, beta or alpha.
-    #[serde(default)]
     pub version_type: String,
-    #[serde(default)]
     pub date_published: String,
+}
+
+impl FromJson for Version {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            id: o.field("id")?,
+            project_id: o.field("project_id")?,
+            version_number: o.field("version_number")?,
+            files: o.field("files")?,
+            dependencies: o.or_default("dependencies")?,
+            changelog: o.optional("changelog")?,
+            version_type: o.or_default("version_type")?,
+            date_published: o.or_default("date_published")?,
+        })
+    }
 }
 
 /// Search result order, as Modrinth's `index` parameter.
@@ -101,35 +134,78 @@ impl Sort {
     }
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Clone, Debug)]
 struct Category {
     name: String,
     project_type: String,
-    #[serde(default)]
     header: String,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+impl FromJson for Category {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            name: o.field("name")?,
+            project_type: o.field("project_type")?,
+            header: o.or_default("header")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Project {
     pub id: String,
     pub title: String,
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug)]
+impl FromJson for Project {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            id: o.field("id")?,
+            title: o.field("title")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct VersionFile {
     pub url: String,
     pub filename: String,
-    #[serde(default)]
     pub primary: bool,
     pub hashes: HashMap<String, String>,
     pub size: u64,
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug)]
+impl FromJson for VersionFile {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            url: o.field("url")?,
+            filename: o.field("filename")?,
+            primary: o.or_default("primary")?,
+            hashes: o.field("hashes")?,
+            size: o.field("size")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Dependency {
     pub project_id: Option<String>,
     pub version_id: Option<String>,
     pub dependency_type: String,
+}
+
+impl FromJson for Dependency {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            project_id: o.optional("project_id")?,
+            version_id: o.optional("version_id")?,
+            dependency_type: o.field("dependency_type")?,
+        })
+    }
 }
 
 impl Version {
@@ -163,20 +239,20 @@ pub fn search(
     offset: u32,
 ) -> Result<SearchResponse> {
     let mut facets = vec![
-        json!([format!("project_type:{project_type}")]),
-        json!([format!("versions:{game_version}")]),
+        json::array([format!("project_type:{project_type}")]),
+        json::array([format!("versions:{game_version}")]),
     ];
     if let Some(l) = loader {
-        facets.push(json!([format!("categories:{l}")]));
+        facets.push(json::array([format!("categories:{l}")]));
     }
     if let Some(c) = category {
-        facets.push(json!([format!("categories:{c}")]));
+        facets.push(json::array([format!("categories:{c}")]));
     }
     let url = format!(
         "{}/search?query={}&facets={}&limit=30&offset={offset}&index={}",
         api(),
         encode(query),
-        encode(&serde_json::Value::from(facets).to_string()),
+        encode(&Value::Array(facets).to_string()),
         sort.index()
     );
     net::get_json(&url)
@@ -203,7 +279,7 @@ pub fn projects(ids: &[String]) -> Result<Vec<Project>> {
     net::get_json(&format!(
         "{}/projects?ids={}",
         api(),
-        encode(&json!(ids).to_string())
+        encode(&json::array(ids).to_string())
     ))
 }
 
@@ -223,10 +299,10 @@ pub fn project_versions(
     let mut url = format!(
         "{}/project/{project}/version?game_versions={}",
         api(),
-        encode(&json!([game_version]).to_string())
+        encode(&json::array([game_version]).to_string())
     );
     if let Some(l) = loader {
-        url.push_str(&format!("&loaders={}", encode(&json!([l]).to_string())));
+        url.push_str(&format!("&loaders={}", encode(&json::array([l]).to_string())));
     }
     net::get_json(&url)
 }
@@ -246,7 +322,12 @@ pub fn latest_for_hashes(
     }
     net::post_json(
         &format!("{}/version_files/update", api()),
-        json!({"hashes": hashes, "algorithm": "sha1", "loaders": [loader], "game_versions": [game_version]}),
+        json::object([
+            ("hashes", json::array(hashes)),
+            ("algorithm", "sha1".into()),
+            ("loaders", json::array([loader])),
+            ("game_versions", json::array([game_version])),
+        ]),
     )
 }
 
@@ -257,7 +338,7 @@ pub fn versions_for_hashes(hashes: &[String]) -> Result<HashMap<String, Version>
     }
     net::post_json(
         &format!("{}/version_files", api()),
-        json!({"hashes": hashes, "algorithm": "sha1"}),
+        json::object([("hashes", json::array(hashes)), ("algorithm", "sha1".into())]),
     )
 }
 

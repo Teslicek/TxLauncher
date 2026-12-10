@@ -1,16 +1,15 @@
 //! Offline accounts and Microsoft login (device code flow -> Xbox Live -> XSTS -> Minecraft).
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
 
+use crate::json::{self, FromJson, ToJson, Value};
 use crate::net::{self, Body};
 use crate::{paths, util};
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(tag = "type", rename_all = "lowercase")]
+/// In accounts.json an object whose "type" is "microsoft" or "offline".
+#[derive(Clone, Debug)]
 pub enum AccountKind {
     Microsoft {
         refresh_token: String,
@@ -20,12 +19,59 @@ pub enum AccountKind {
     Offline,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct Account {
     /// Minecraft UUID without dashes.
     pub uuid: String,
     pub name: String,
     pub kind: AccountKind,
+}
+
+impl FromJson for AccountKind {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+
+        match o.field::<String>("type")?.as_str() {
+            "microsoft" => Ok(AccountKind::Microsoft {
+                refresh_token: o.field("refresh_token")?,
+                access_token: o.field("access_token")?,
+                expires_at: o.field("expires_at")?,
+            }),
+            "offline" => Ok(AccountKind::Offline),
+            other => bail!("unknown account type \"{other}\""),
+        }
+    }
+}
+
+impl ToJson for AccountKind {
+    fn to_json(&self) -> Value {
+        match self {
+            AccountKind::Microsoft { refresh_token, access_token, expires_at } => json::object([
+                ("type", "microsoft".into()),
+                ("refresh_token", refresh_token.to_json()),
+                ("access_token", access_token.to_json()),
+                ("expires_at", expires_at.to_json()),
+            ]),
+            AccountKind::Offline => json::object([("type", "offline".into())]),
+        }
+    }
+}
+
+impl FromJson for Account {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            uuid: o.field("uuid")?,
+            name: o.field("name")?,
+            kind: o.field("kind")?,
+        })
+    }
+}
+
+impl ToJson for Account {
+    fn to_json(&self) -> Value {
+        json::object([("uuid", self.uuid.to_json()), ("name", self.name.to_json()), ("kind", self.kind.to_json())])
+    }
 }
 
 impl Account {
@@ -78,10 +124,26 @@ pub fn valid_offline_name(name: &str) -> bool {
     (3..=16).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-#[derive(Serialize, Deserialize, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct AccountStore {
     pub accounts: Vec<Account>,
     pub selected: Option<String>,
+}
+
+impl FromJson for AccountStore {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            accounts: o.field("accounts")?,
+            selected: o.optional("selected")?,
+        })
+    }
+}
+
+impl ToJson for AccountStore {
+    fn to_json(&self) -> Value {
+        json::object([("accounts", self.accounts.to_json()), ("selected", self.selected.to_json())])
+    }
 }
 
 impl AccountStore {
@@ -157,13 +219,26 @@ const MS_DEVICE_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/
 /// fails (AADSTS70000), and accounts signed in through Prism only agreed to these.
 const SCOPE: &str = "XboxLive.SignIn XboxLive.offline_access";
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct DeviceCode {
     pub device_code: String,
     pub user_code: String,
     pub verification_uri: String,
     pub expires_in: u64,
     pub interval: u64,
+}
+
+impl FromJson for DeviceCode {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            device_code: o.field("device_code")?,
+            user_code: o.field("user_code")?,
+            verification_uri: o.field("verification_uri")?,
+            expires_in: o.field("expires_in")?,
+            interval: o.field("interval")?,
+        })
+    }
 }
 
 impl DeviceCode {
@@ -173,17 +248,34 @@ impl DeviceCode {
     }
 }
 
-#[derive(Deserialize)]
 struct MsToken {
     access_token: String,
     refresh_token: String,
 }
 
-#[derive(Deserialize)]
+impl FromJson for MsToken {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            access_token: o.field("access_token")?,
+            refresh_token: o.field("refresh_token")?,
+        })
+    }
+}
+
 struct MsError {
     error: String,
-    #[serde(default)]
     error_description: String,
+}
+
+impl FromJson for MsError {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            error: o.field("error")?,
+            error_description: o.or_default("error_description")?,
+        })
+    }
 }
 
 pub fn start_device_login(client_id: &str) -> Result<DeviceCode> {
@@ -201,7 +293,7 @@ pub fn start_device_login(client_id: &str) -> Result<DeviceCode> {
     )?;
     let body = resp.text();
     if !resp.is_success() {
-        let err: Option<MsError> = serde_json::from_str(&body).ok();
+        let err = json::from_str::<MsError>(&body).ok();
         let desc = err.map(|e| e.error_description).unwrap_or(body);
         if desc.contains("AADSTS700016") {
             bail!(
@@ -218,7 +310,7 @@ pub fn start_device_login(client_id: &str) -> Result<DeviceCode> {
         let short = desc.split(" Trace ID").next().unwrap_or(&desc).trim();
         bail!("Microsoft rejected the login request: {short}");
     }
-    Ok(serde_json::from_str(&body)?)
+    json::from_str(&body)
 }
 
 /// Polls until the user finishes signing in, then runs the rest of the chain.
@@ -245,9 +337,9 @@ pub fn finish_device_login(client_id: &str, code: &DeviceCode) -> Result<Account
         )?;
         let body = resp.text();
         if resp.is_success() {
-            break serde_json::from_str::<MsToken>(&body)?;
+            break json::from_str::<MsToken>(&body)?;
         }
-        let err: MsError = serde_json::from_str(&body).context("unexpected token response")?;
+        let err: MsError = json::from_str(&body).context("unexpected token response")?;
         match err.error.as_str() {
             "authorization_pending" => {}
             "slow_down" => interval += 5,
@@ -283,7 +375,7 @@ pub fn refresh(client_id: &str, account: &Account) -> Result<Account> {
         return Err(net::HttpError { url: MS_TOKEN_URL.into(), kind: net::HttpErrorKind::Status(resp.status) }.into());
     }
     if !resp.is_success() {
-        let desc = serde_json::from_slice::<MsError>(&resp.body)
+        let desc = json::from_slice::<MsError>(&resp.body)
             .map(|e| e.error_description)
             .map_err(|_| String::from_utf8_lossy(&resp.body).into_owned());
         // Microsoft's text is long; its error code (AADSTS...) is enough to look it up.
@@ -299,44 +391,86 @@ pub fn refresh(client_id: &str, account: &Account) -> Result<Account> {
     minecraft_login(token.access_token, token.refresh_token)
 }
 
-#[derive(Deserialize)]
 struct XblResponse {
-    #[serde(rename = "Token")]
     token: String,
-    #[serde(rename = "DisplayClaims")]
     display_claims: XblClaims,
 }
 
-#[derive(Deserialize)]
+impl FromJson for XblResponse {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            token: o.field("Token")?,
+            display_claims: o.field("DisplayClaims")?,
+        })
+    }
+}
+
 struct XblClaims {
     xui: Vec<XblUser>,
 }
 
-#[derive(Deserialize)]
+impl FromJson for XblClaims {
+    fn from_json(value: &Value) -> Result<Self> {
+        Ok(Self { xui: value.object()?.field("xui")? })
+    }
+}
+
 struct XblUser {
     uhs: String,
 }
 
-#[derive(Deserialize)]
+impl FromJson for XblUser {
+    fn from_json(value: &Value) -> Result<Self> {
+        Ok(Self { uhs: value.object()?.field("uhs")? })
+    }
+}
+
 struct McLogin {
     access_token: String,
     expires_in: i64,
 }
 
-#[derive(Deserialize)]
+impl FromJson for McLogin {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            access_token: o.field("access_token")?,
+            expires_in: o.field("expires_in")?,
+        })
+    }
+}
+
 struct McProfile {
     id: String,
     name: String,
 }
 
+impl FromJson for McProfile {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            id: o.field("id")?,
+            name: o.field("name")?,
+        })
+    }
+}
+
 fn minecraft_login(ms_access: String, ms_refresh: String) -> Result<Account> {
     let xbl: XblResponse = net::post_json(
         "https://user.auth.xboxlive.com/user/authenticate",
-        json!({
-            "Properties": {"AuthMethod": "RPS", "SiteName": "user.auth.xboxlive.com", "RpsTicket": format!("d={ms_access}")},
-            "RelyingParty": "http://auth.xboxlive.com",
-            "TokenType": "JWT"
-        }),
+        json::object([
+            (
+                "Properties",
+                json::object([
+                    ("AuthMethod", "RPS".into()),
+                    ("SiteName", "user.auth.xboxlive.com".into()),
+                    ("RpsTicket", format!("d={ms_access}").into()),
+                ]),
+            ),
+            ("RelyingParty", "http://auth.xboxlive.com".into()),
+            ("TokenType", "JWT".into()),
+        ]),
     )
     .context("Xbox Live authentication failed")?;
 
@@ -344,15 +478,15 @@ fn minecraft_login(ms_access: String, ms_refresh: String) -> Result<Account> {
         net::Method::Post,
         "https://xsts.auth.xboxlive.com/xsts/authorize",
         None,
-        Body::Json(json!({
-            "Properties": {"SandboxId": "RETAIL", "UserTokens": [xbl.token]},
-            "RelyingParty": "rp://api.minecraftservices.com/",
-            "TokenType": "JWT"
-        })),
+        Body::Json(json::object([
+            ("Properties", json::object([("SandboxId", "RETAIL".into()), ("UserTokens", json::array([xbl.token]))])),
+            ("RelyingParty", "rp://api.minecraftservices.com/".into()),
+            ("TokenType", "JWT".into()),
+        ])),
     )?;
     if resp.status == 401 {
-        let v: serde_json::Value = resp.json().unwrap_or_default();
-        let msg = match v["XErr"].as_u64() {
+        let v: Value = resp.json().unwrap_or_default();
+        let msg = match v.get("XErr").and_then(Value::as_u64) {
             Some(2148916233) => {
                 "This Microsoft account has no Xbox profile. Sign in once at xbox.com to create one."
             }
@@ -375,7 +509,7 @@ fn minecraft_login(ms_access: String, ms_refresh: String) -> Result<Account> {
 
     let mc: McLogin = net::post_json(
         "https://api.minecraftservices.com/authentication/login_with_xbox",
-        json!({"identityToken": format!("XBL3.0 x={uhs};{}", xsts.token)}),
+        json::object([("identityToken", format!("XBL3.0 x={uhs};{}", xsts.token).into())]),
     )
     .context("Minecraft login failed. If this keeps happening, the client ID may not be approved for Minecraft.")?;
 
@@ -432,6 +566,71 @@ mod tests {
         mine.merge_newer(disk.accounts);
         let tokens: Vec<&str> = mine.accounts.iter().map(|a| a.access_token()).collect();
         assert_eq!(tokens, ["new", "fresh", "0"]);
+    }
+
+    /// Replies shaped like the ones Microsoft, Xbox Live and Minecraft send.
+    #[test]
+    fn reads_login_replies() {
+        let code: DeviceCode = json::from_str(
+            r#"{"user_code":"ABCD1234","device_code":"dc","verification_uri":"https://www.microsoft.com/link","expires_in":900,"interval":5,"message":"m"}"#,
+        )
+        .unwrap();
+        assert_eq!((code.device_code.as_str(), code.expires_in, code.interval), ("dc", 900, 5));
+        assert_eq!(code.link(), "https://www.microsoft.com/link?otc=ABCD1234");
+        let token: MsToken =
+            json::from_str(r#"{"token_type":"Bearer","expires_in":3600,"access_token":"at","refresh_token":"rt"}"#).unwrap();
+        assert_eq!((token.access_token.as_str(), token.refresh_token.as_str()), ("at", "rt"));
+        assert!(json::from_str::<MsToken>(r#"{"access_token":"at"}"#).is_err(), "no refresh token");
+        let pending: MsError = json::from_str(r#"{"error":"authorization_pending","error_codes":[70016]}"#).unwrap();
+        assert_eq!((pending.error.as_str(), pending.error_description.as_str()), ("authorization_pending", ""));
+        let failed: MsError = json::from_str(r#"{"error":"invalid_grant","error_description":"AADSTS70000: x"}"#).unwrap();
+        assert_eq!(failed.error_description, "AADSTS70000: x");
+        let xbl: XblResponse =
+            json::from_str(r#"{"IssueInstant":"i","NotAfter":"n","Token":"tok","DisplayClaims":{"xui":[{"uhs":"123"}]}}"#).unwrap();
+        assert_eq!((xbl.token.as_str(), xbl.display_claims.xui[0].uhs.as_str()), ("tok", "123"));
+        assert!(json::from_str::<XblResponse>(r#"{"Token":"tok","DisplayClaims":{"xui":[{}]}}"#).is_err());
+        let login: McLogin = json::from_str(r#"{"username":"u","roles":[],"access_token":"mc","token_type":"Bearer","expires_in":86400}"#).unwrap();
+        assert_eq!((login.access_token.as_str(), login.expires_in), ("mc", 86400));
+        let profile: McProfile = json::from_str(r#"{"id":"9a76","name":"Steve","skins":[],"capes":[]}"#).unwrap();
+        assert_eq!((profile.id.as_str(), profile.name.as_str()), ("9a76", "Steve"));
+    }
+
+    /// accounts.json keeps its layout, and what is written reads back the same.
+    #[test]
+    fn accounts_file_round_trip() {
+        let store = AccountStore { accounts: vec![microsoft("a", "tok", 100), Account::offline("Steve")], selected: Some("a".into()) };
+        let text = json::pretty(&store.to_json());
+        assert_eq!(
+            text,
+            r#"{
+  "accounts": [
+    {
+      "uuid": "a",
+      "name": "a",
+      "kind": {
+        "type": "microsoft",
+        "refresh_token": "tok",
+        "access_token": "tok",
+        "expires_at": 100
+      }
+    },
+    {
+      "uuid": "b50ad385829d3141a2167e7d7539ba7f",
+      "name": "Steve",
+      "kind": {
+        "type": "offline"
+      }
+    }
+  ],
+  "selected": "a"
+}"#
+            .replace("b50ad385829d3141a2167e7d7539ba7f", &offline_uuid("Steve"))
+        );
+        let back: AccountStore = json::from_str(&text).unwrap();
+        assert_eq!(back.to_json(), store.to_json());
+        assert_eq!(json::from_str::<AccountStore>(r#"{"accounts":[]}"#).unwrap().selected, None);
+        assert!(json::from_str::<AccountStore>(r#"{"selected":null}"#).is_err(), "no account list");
+        assert!(json::from_str::<AccountStore>(r#"{"accounts":[{"uuid":"a","name":"a","kind":{"type":"mojang"}}]}"#).is_err());
     }
 
     #[test]

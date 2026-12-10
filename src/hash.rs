@@ -518,17 +518,16 @@ mod speed {
         });
         std::fs::remove_dir_all(&dir).unwrap();
 
-        let json = serde_json::json!({
-            "objects": (0..20000).map(|i| (format!("minecraft/sounds/x{i}.ogg"),
-                serde_json::json!({"hash": format!("{:040x}", i), "size": i})))
-                .collect::<serde_json::Map<_, _>>()
-        })
-        .to_string();
+        let objects = (0..20000u32).map(|i| {
+            let object = crate::json::object([("hash", format!("{i:040x}").into()), ("size", i.into())]);
+            (format!("minecraft/sounds/x{i}.ogg"), object)
+        });
+        let json = crate::json::object([("objects", crate::json::object(objects))]).to_string();
         time("json", json.len(), || {
             let v: std::collections::HashMap<
                 String,
-                std::collections::HashMap<String, serde_json::Value>,
-            > = serde_json::from_str(&json).unwrap();
+                std::collections::HashMap<String, crate::json::Value>,
+            > = crate::json::from_str(&json).unwrap();
             std::hint::black_box(v);
         });
     }

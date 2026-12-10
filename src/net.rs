@@ -2,7 +2,7 @@
 //! UI calls it from job threads (`App::spawn`) so it never waits on a socket.
 
 use anyhow::{Context, Result, bail};
-use serde::de::DeserializeOwned;
+use crate::json::{self, FromJson};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -201,7 +201,7 @@ impl HttpError {
 
 pub enum Body {
     Empty,
-    Json(serde_json::Value),
+    Json(json::Value),
     Form(Vec<(&'static str, String)>),
     Raw {
         content_type: String,
@@ -232,8 +232,8 @@ impl Response {
         }
     }
 
-    pub fn json<T: DeserializeOwned>(&self) -> Result<T> {
-        serde_json::from_slice(&self.body)
+    pub fn json<T: FromJson>(&self) -> Result<T> {
+        json::from_slice(&self.body)
             .with_context(|| format!("unexpected reply from {}", self.url))
     }
 
@@ -309,20 +309,20 @@ pub fn send(
     send_blocking(method, &url, bearer.as_deref(), body)
 }
 
-pub fn get_json<T: DeserializeOwned>(url: &str) -> Result<T> {
+pub fn get_json<T: FromJson>(url: &str) -> Result<T> {
     send(Method::Get, url, None, Body::Empty)?
         .error_for_status()?
         .json()
 }
 
-pub fn post_json<T: DeserializeOwned>(url: &str, value: serde_json::Value) -> Result<T> {
+pub fn post_json<T: FromJson>(url: &str, value: json::Value) -> Result<T> {
     send(Method::Post, url, None, Body::Json(value))?
         .error_for_status()?
         .json()
 }
 
 /// Fetch JSON, saving it to `cache`. Falls back to the cached copy when offline.
-pub fn get_json_cached<T: DeserializeOwned>(url: &str, cache: &Path) -> Result<T> {
+pub fn get_json_cached<T: FromJson>(url: &str, cache: &Path) -> Result<T> {
     let fetched = (|| {
         let resp = send(Method::Get, url, None, Body::Empty)?.error_for_status()?;
         let value: T = resp.json()?;
@@ -336,7 +336,7 @@ pub fn get_json_cached<T: DeserializeOwned>(url: &str, cache: &Path) -> Result<T
         Ok(v) => Ok(v),
         Err(e) => {
             let bytes = std::fs::read(cache).map_err(|_| e)?;
-            Ok(serde_json::from_slice(&bytes)?)
+            json::from_slice(&bytes)
         }
     }
 }
@@ -710,12 +710,12 @@ mod tests {
                         "/echo" => (
                             "200 OK",
                             String::new(),
-                            serde_json::json!({
-                                "type": header("content-type"),
-                                "auth": header("authorization"),
-                                "agent": header("user-agent"),
-                                "body": String::from_utf8_lossy(&body),
-                            })
+                            json::object([
+                                ("type", header("content-type").into()),
+                                ("auth", header("authorization").into()),
+                                ("agent", header("user-agent").into()),
+                                ("body", String::from_utf8_lossy(&body).as_ref().into()),
+                            ])
                             .to_string()
                             .into_bytes(),
                         ),
@@ -757,14 +757,14 @@ mod tests {
     #[test]
     fn transport() {
         let base = server();
-        let v: serde_json::Value = get_json(&format!("{base}/json")).unwrap();
-        assert_eq!(v["a"], 1);
-        let v: serde_json::Value = get_json(&format!("{base}/redirect")).unwrap();
-        assert_eq!(v["a"], 1, "redirects are followed");
+        let v: json::Value = get_json(&format!("{base}/json")).unwrap();
+        assert_eq!(v.get("a"), Some(&json::Value::Uint(1)));
+        let v: json::Value = get_json(&format!("{base}/redirect")).unwrap();
+        assert_eq!(v.get("a"), Some(&json::Value::Uint(1)), "redirects are followed");
 
         let r = send(Method::Get, format!("{base}/missing"), None, Body::Empty).unwrap();
         assert_eq!((r.status, r.text().as_str()), (404, "nope"));
-        let e = get_json::<serde_json::Value>(&format!("{base}/missing")).unwrap_err();
+        let e = get_json::<json::Value>(&format!("{base}/missing")).unwrap_err();
         assert!(describe(&e).contains("404"), "{}", describe(&e));
 
         let r = send(
@@ -774,15 +774,16 @@ mod tests {
             Body::Form(vec![("a", "x y".into()), ("b", "1&2".into())]),
         )
         .unwrap();
-        let v: serde_json::Value = r.json().unwrap();
-        assert_eq!(v["type"], "application/x-www-form-urlencoded");
-        assert_eq!(v["auth"], "Bearer tok");
-        assert_eq!(v["body"], "a=x%20y&b=1%262");
-        assert!(v["agent"].as_str().unwrap().starts_with("Teslicek/"));
-        let v: serde_json::Value =
-            post_json(&format!("{base}/echo"), serde_json::json!({"k": "v"})).unwrap();
-        assert_eq!(v["type"], "application/json");
-        assert_eq!(v["body"], r#"{"k":"v"}"#);
+        let text = |v: &json::Value, name: &str| v.get(name).and_then(json::Value::as_str).unwrap().to_string();
+        let v: json::Value = r.json().unwrap();
+        assert_eq!(text(&v, "type"), "application/x-www-form-urlencoded");
+        assert_eq!(text(&v, "auth"), "Bearer tok");
+        assert_eq!(text(&v, "body"), "a=x%20y&b=1%262");
+        assert!(text(&v, "agent").starts_with("Teslicek/"));
+        let v: json::Value =
+            post_json(&format!("{base}/echo"), json::object([("k", "v".into())])).unwrap();
+        assert_eq!(text(&v, "type"), "application/json");
+        assert_eq!(text(&v, "body"), r#"{"k":"v"}"#);
 
         let r = send(Method::Get, format!("{base}/gzip"), None, Body::Empty).unwrap();
         assert_eq!(r.text(), "compressed text");
@@ -832,7 +833,7 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
-        let e = get_json::<serde_json::Value>(&format!("http://127.0.0.1:{port}/")).unwrap_err();
+        let e = get_json::<json::Value>(&format!("http://127.0.0.1:{port}/")).unwrap_err();
         assert!(
             describe(&e).starts_with("Can't reach 127.0.0.1."),
             "{}",

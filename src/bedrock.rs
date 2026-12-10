@@ -3,11 +3,11 @@
 //! files unpacked into them.
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
 use std::io::{Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::json::{self, FromJson, Value};
 use crate::mods::{ICON_SIZE, Icon};
 use crate::nbt::{self, Tag};
 use crate::packs::{Entry, LevelInfo};
@@ -104,9 +104,14 @@ pub fn is_newer(a: &str, b: &str) -> bool {
     crate::util::natural_cmp(a, b).is_gt()
 }
 
-#[derive(Deserialize)]
 struct VersionList {
     release: std::collections::HashMap<String, Vec<String>>,
+}
+
+impl FromJson for VersionList {
+    fn from_json(value: &Value) -> Result<Self> {
+        Ok(Self { release: value.object()?.field("release")? })
+    }
 }
 
 /// The newest release's package version, read from the file names of its download links. Network.
@@ -377,31 +382,53 @@ fn mode(game_type: Option<i32>, hardcore: bool) -> String {
     }
 }
 
-#[derive(Deserialize)]
 struct Manifest {
     header: Header,
-    #[serde(default)]
     modules: Vec<Module>,
 }
 
-#[derive(Deserialize)]
+impl FromJson for Manifest {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            header: o.field("header")?,
+            modules: o.or_default("modules")?,
+        })
+    }
+}
+
 struct Header {
     name: String,
-    #[serde(default)]
     description: String,
     uuid: String,
 }
 
-#[derive(Deserialize)]
+impl FromJson for Header {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            name: o.field("name")?,
+            description: o.or_default("description")?,
+            uuid: o.field("uuid")?,
+        })
+    }
+}
+
 struct Module {
-    #[serde(rename = "type")]
+    /// "type" in the file: resources, data, script...
     kind: String,
+}
+
+impl FromJson for Module {
+    fn from_json(value: &Value) -> Result<Self> {
+        Ok(Self { kind: value.object()?.field("type")? })
+    }
 }
 
 impl Manifest {
     fn parse(bytes: &[u8]) -> Result<Manifest> {
         let text = String::from_utf8_lossy(bytes);
-        serde_json::from_str(text.trim_start_matches('\u{feff}')).context("manifest.json isn't valid")
+        json::from_str(text.trim_start_matches('\u{feff}')).context("manifest.json isn't valid")
     }
 
     /// Resource packs have a "resources" module; behavior packs "data" or "script" modules.

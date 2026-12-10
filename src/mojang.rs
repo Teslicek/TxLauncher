@@ -1,10 +1,10 @@
 //! Mojang version manifest, version JSON format and rule evaluation.
 
-use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+use anyhow::{Context, Result, bail};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+use crate::json::{FromJson, Value};
 use crate::{net, paths, util};
 
 pub const MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
@@ -22,72 +22,112 @@ const PATCHED_FREETYPE_NATIVES: [(&str, &str, u64); 6] = [
     ("natives-windows-x86", "cae34fec6b4622218af1e3b14af90fef58df3013", 1000778),
 ];
 
-#[derive(Deserialize, Serialize, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct VersionManifest {
     pub latest: Latest,
     pub versions: Vec<ManifestEntry>,
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug)]
-pub struct Latest {
-    pub release: String,
-    pub snapshot: String,
+impl FromJson for VersionManifest {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            latest: o.field("latest")?,
+            versions: o.field("versions")?,
+        })
+    }
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug)]
+pub struct Latest {
+    pub release: String,
+}
+
+impl FromJson for Latest {
+    fn from_json(value: &Value) -> Result<Self> {
+        Ok(Self { release: value.object()?.field("release")? })
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct ManifestEntry {
     pub id: String,
-    #[serde(rename = "type")]
+    /// "type" in the file: release, snapshot, old_beta or old_alpha.
     pub kind: String,
     pub url: String,
-    #[serde(default)]
     pub sha1: Option<String>,
-    #[serde(default)]
     pub release_time: String,
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug, Default)]
-#[serde(rename_all = "camelCase")]
+impl FromJson for ManifestEntry {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            id: o.field("id")?,
+            kind: o.field("type")?,
+            url: o.field("url")?,
+            sha1: o.optional("sha1")?,
+            release_time: o.or_default("releaseTime")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct VersionJson {
     pub id: String,
-    #[serde(rename = "type", default)]
+    /// "type" in the file.
     pub kind: Option<String>,
-    #[serde(default)]
     pub main_class: String,
-    #[serde(default)]
-    pub inherits_from: Option<String>,
-    #[serde(default)]
     pub minecraft_arguments: Option<String>,
-    #[serde(default)]
     pub arguments: Option<Arguments>,
-    #[serde(default)]
     pub asset_index: Option<AssetIndexRef>,
-    #[serde(default)]
     pub assets: Option<String>,
-    #[serde(default)]
     pub downloads: Option<VersionDownloads>,
-    #[serde(default)]
     pub libraries: Vec<Library>,
-    #[serde(default)]
     pub java_version: Option<JavaVersion>,
-    #[serde(default)]
     pub logging: Option<Logging>,
     /// Id of the vanilla version whose client jar is used. Set by `merge`; not part of Mojang's format.
-    #[serde(skip)]
     pub jar: Option<String>,
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug, Default)]
+impl FromJson for VersionJson {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            id: o.field("id")?,
+            kind: o.optional("type")?,
+            main_class: o.or_default("mainClass")?,
+            minecraft_arguments: o.optional("minecraftArguments")?,
+            arguments: o.optional("arguments")?,
+            asset_index: o.optional("assetIndex")?,
+            assets: o.optional("assets")?,
+            downloads: o.optional("downloads")?,
+            libraries: o.or_default("libraries")?,
+            java_version: o.optional("javaVersion")?,
+            logging: o.optional("logging")?,
+            jar: None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Arguments {
-    #[serde(default)]
     pub game: Vec<Argument>,
-    #[serde(default)]
     pub jvm: Vec<Argument>,
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug)]
-#[serde(untagged)]
+impl FromJson for Arguments {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            game: o.or_default("game")?,
+            jvm: o.or_default("jvm")?,
+        })
+    }
+}
+
+/// A plain string, or an object with the rules that decide whether its value is used.
+#[derive(Clone, Debug)]
 pub enum Argument {
     Plain(String),
     Ruled {
@@ -96,15 +136,37 @@ pub enum Argument {
     },
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug)]
-#[serde(untagged)]
+impl FromJson for Argument {
+    fn from_json(value: &Value) -> Result<Self> {
+        match value {
+            Value::String(s) => Ok(Argument::Plain(s.clone())),
+            Value::Object(o) => Ok(Argument::Ruled {
+                rules: o.field("rules")?,
+                value: o.field("value")?,
+            }),
+            other => bail!("expected a string or an object, found {}", other.kind()),
+        }
+    }
+}
+
+/// One string or a list of them.
+#[derive(Clone, Debug)]
 pub enum StringOrVec {
     One(String),
     Many(Vec<String>),
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
+impl FromJson for StringOrVec {
+    fn from_json(value: &Value) -> Result<Self> {
+        match value {
+            Value::String(s) => Ok(StringOrVec::One(s.clone())),
+            Value::Array(_) => Ok(StringOrVec::Many(FromJson::from_json(value)?)),
+            other => bail!("expected a string or a list of strings, found {}", other.kind()),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct AssetIndexRef {
     pub id: String,
     pub sha1: String,
@@ -112,42 +174,93 @@ pub struct AssetIndexRef {
     pub url: String,
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug, Default)]
+impl FromJson for AssetIndexRef {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            id: o.field("id")?,
+            sha1: o.field("sha1")?,
+            size: o.field("size")?,
+            url: o.field("url")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct VersionDownloads {
     pub client: Option<Artifact>,
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug)]
+impl FromJson for VersionDownloads {
+    fn from_json(value: &Value) -> Result<Self> {
+        Ok(Self { client: value.object()?.optional("client")? })
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Artifact {
-    #[serde(default)]
     pub path: Option<String>,
     pub url: String,
-    #[serde(default)]
     pub sha1: Option<String>,
-    #[serde(default)]
     pub size: Option<u64>,
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
+impl FromJson for Artifact {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            path: o.optional("path")?,
+            url: o.field("url")?,
+            sha1: o.optional("sha1")?,
+            size: o.optional("size")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct JavaVersion {
-    #[serde(default)]
     pub component: Option<String>,
     pub major_version: u32,
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug)]
+impl FromJson for JavaVersion {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            component: o.optional("component")?,
+            major_version: o.field("majorVersion")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Logging {
     pub client: Option<LoggingClient>,
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug)]
+impl FromJson for Logging {
+    fn from_json(value: &Value) -> Result<Self> {
+        Ok(Self { client: value.object()?.optional("client")? })
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct LoggingClient {
     pub argument: String,
     pub file: LogFile,
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug)]
+impl FromJson for LoggingClient {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            argument: o.field("argument")?,
+            file: o.field("file")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct LogFile {
     pub id: String,
     pub sha1: String,
@@ -155,55 +268,106 @@ pub struct LogFile {
     pub url: String,
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug)]
+impl FromJson for LogFile {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            id: o.field("id")?,
+            sha1: o.field("sha1")?,
+            size: o.field("size")?,
+            url: o.field("url")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Library {
     pub name: String,
-    #[serde(default)]
     pub downloads: Option<LibraryDownloads>,
-    #[serde(default)]
     pub rules: Option<Vec<Rule>>,
-    #[serde(default)]
     pub natives: Option<HashMap<String, String>>,
-    #[serde(default)]
     pub extract: Option<Extract>,
     /// Maven repository base (Fabric-style libraries).
-    #[serde(default)]
     pub url: Option<String>,
-    #[serde(default)]
     pub sha1: Option<String>,
-    #[serde(default)]
     pub size: Option<u64>,
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug, Default)]
+impl FromJson for Library {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            name: o.field("name")?,
+            downloads: o.optional("downloads")?,
+            rules: o.optional("rules")?,
+            natives: o.optional("natives")?,
+            extract: o.optional("extract")?,
+            url: o.optional("url")?,
+            sha1: o.optional("sha1")?,
+            size: o.optional("size")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct LibraryDownloads {
-    #[serde(default)]
     pub artifact: Option<Artifact>,
-    #[serde(default)]
     pub classifiers: Option<HashMap<String, Artifact>>,
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug, Default)]
+impl FromJson for LibraryDownloads {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            artifact: o.optional("artifact")?,
+            classifiers: o.optional("classifiers")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Extract {
-    #[serde(default)]
     pub exclude: Vec<String>,
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug)]
+impl FromJson for Extract {
+    fn from_json(value: &Value) -> Result<Self> {
+        Ok(Self { exclude: value.object()?.or_default("exclude")? })
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Rule {
     pub action: String,
-    #[serde(default)]
     pub os: Option<OsRule>,
-    #[serde(default)]
     pub features: Option<HashMap<String, bool>>,
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug)]
+impl FromJson for Rule {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            action: o.field("action")?,
+            os: o.optional("os")?,
+            features: o.optional("features")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct OsRule {
-    #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
     pub arch: Option<String>,
+}
+
+impl FromJson for OsRule {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            name: o.optional("name")?,
+            arch: o.optional("arch")?,
+        })
+    }
 }
 
 /// Launcher features referenced by argument rules. Anything not listed counts as off.
@@ -346,19 +510,39 @@ impl Library {
     }
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct AssetIndex {
     pub objects: HashMap<String, AssetObject>,
-    #[serde(default, rename = "virtual")]
+    /// "virtual" in the file.
     pub is_virtual: bool,
-    #[serde(default)]
     pub map_to_resources: bool,
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug)]
+impl FromJson for AssetIndex {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            objects: o.field("objects")?,
+            is_virtual: o.or_default("virtual")?,
+            map_to_resources: o.or_default("map_to_resources")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct AssetObject {
     pub hash: String,
     pub size: u64,
+}
+
+impl FromJson for AssetObject {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            hash: o.field("hash")?,
+            size: o.field("size")?,
+        })
+    }
 }
 
 impl AssetObject {
@@ -458,7 +642,6 @@ pub fn merge(parent: VersionJson, child: VersionJson) -> VersionJson {
         } else {
             child.main_class
         },
-        inherits_from: None,
         minecraft_arguments: child.minecraft_arguments.or(parent.minecraft_arguments),
         arguments,
         asset_index: parent.asset_index,
@@ -477,14 +660,14 @@ mod tests {
     #[test]
     fn rules() {
         let win_only: Vec<Rule> =
-            serde_json::from_str(r#"[{"action":"allow","os":{"name":"windows"}}]"#).unwrap();
+            crate::json::from_str(r#"[{"action":"allow","os":{"name":"windows"}}]"#).unwrap();
         assert_eq!(rules_allow(&win_only, &Features::default()), cfg!(windows));
-        let not_osx: Vec<Rule> = serde_json::from_str(
+        let not_osx: Vec<Rule> = crate::json::from_str(
             r#"[{"action":"allow"},{"action":"disallow","os":{"name":"osx"}}]"#,
         )
         .unwrap();
         assert!(rules_allow(&not_osx, &Features::default()));
-        let res: Vec<Rule> = serde_json::from_str(
+        let res: Vec<Rule> = crate::json::from_str(
             r#"[{"action":"allow","features":{"has_custom_resolution":true}}]"#,
         )
         .unwrap();
@@ -499,7 +682,7 @@ mod tests {
 
     #[test]
     fn parse_args() {
-        let a: Arguments = serde_json::from_str(
+        let a: Arguments = crate::json::from_str(
             r#"{"game":["--username","${auth_player_name}",{"rules":[{"action":"allow","features":{"is_demo_user":true}}],"value":"--demo"}],
                "jvm":[{"rules":[{"action":"allow","os":{"name":"osx"}}],"value":["-XstartOnFirstThread"]},"-cp","${classpath}"]}"#,
         )
@@ -510,7 +693,7 @@ mod tests {
 
     #[test]
     fn swaps_vulnerable_freetype_natives() {
-        let mut version: VersionJson = serde_json::from_str(
+        let mut version: VersionJson = crate::json::from_str(
             r#"{"id":"1.21.11","libraries":[
                 {"name":"org.lwjgl:lwjgl-freetype:3.3.3","downloads":{"artifact":{"path":"org/lwjgl/lwjgl-freetype/3.3.3/lwjgl-freetype-3.3.3.jar","url":"https://libraries.minecraft.net/org/lwjgl/lwjgl-freetype/3.3.3/lwjgl-freetype-3.3.3.jar","sha1":"bindings","size":1}}},
                 {"name":"org.lwjgl:lwjgl-freetype:3.3.3:natives-windows","downloads":{"artifact":{"path":"org/lwjgl/lwjgl-freetype/3.3.3/lwjgl-freetype-3.3.3-natives-windows.jar","url":"https://libraries.minecraft.net/org/lwjgl/lwjgl-freetype/3.3.3/lwjgl-freetype-3.3.3-natives-windows.jar","sha1":"old","size":2}},"rules":[{"action":"allow","os":{"name":"windows"}}]},

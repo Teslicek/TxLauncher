@@ -1,22 +1,37 @@
 use anyhow::Result;
-use serde::Deserialize;
 
+use crate::json::{FromJson, Value};
 use crate::mojang::{self, VersionJson};
 use crate::{net, paths, util};
 
 const META: &str = "https://meta.fabricmc.net/v2";
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct LoaderEntry {
     pub loader: LoaderInfo,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+impl FromJson for LoaderEntry {
+    fn from_json(value: &Value) -> Result<Self> {
+        Ok(Self { loader: value.object()?.field("loader")? })
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct LoaderInfo {
     pub version: String,
     /// Fabric sets this on its newest release only (the recommended one), not to mark betas.
-    #[serde(default)]
     pub stable: bool,
+}
+
+impl FromJson for LoaderInfo {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            version: o.field("version")?,
+            stable: o.or_default("stable")?,
+        })
+    }
 }
 
 impl LoaderInfo {
@@ -52,8 +67,9 @@ pub fn version(game: &str, loader: &str, refresh: bool) -> Result<VersionJson> {
         Some(Ok(v)) => v,
         _ => {
             let url = format!("{META}/versions/loader/{game}/{loader}/profile/json");
-            let v: VersionJson = net::get_json(&url)?;
-            util::write_json(&path, &v)?;
+            let reply = net::send(net::Method::Get, url, None, net::Body::Empty)?.error_for_status()?;
+            let v: VersionJson = reply.json()?;
+            util::write_atomic(&path, &reply.body)?;
             v
         }
     };

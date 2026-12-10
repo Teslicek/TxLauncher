@@ -5,11 +5,11 @@
 //! into Prism's accounts.json while Prism isn't running (Prism would overwrite the file).
 
 use anyhow::{Context, Result, bail};
-use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 use crate::accounts::{Account, AccountKind};
 use crate::config::Config;
+use crate::json::{self, Object, Value};
 
 /// Prism's accounts.json: the folder set in the settings, else Prism's usual data folder.
 pub fn accounts_file(cfg: &Config) -> Option<PathBuf> {
@@ -46,31 +46,42 @@ pub fn running() -> Result<bool> {
 
 fn read(path: &Path) -> Result<Value> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
+    json::parse(&bytes).with_context(|| format!("parsing {}", path.display()))
 }
 
 /// Prism's Microsoft accounts as TxLauncher accounts (Minecraft token and refresh token).
 pub fn logins(path: &Path) -> Result<Vec<Account>> {
     let root = read(path)?;
-    let list = root["accounts"]
-        .as_array()
+    let list = root
+        .get("accounts")
+        .and_then(Value::as_array)
         .with_context(|| format!("{} has no account list", path.display()))?;
     Ok(list.iter().filter_map(login).collect())
 }
 
 fn login(entry: &Value) -> Option<Account> {
-    if entry["type"].as_str() != Some("MSA") {
+    if entry.get("type").and_then(Value::as_str) != Some("MSA") {
         return None;
     }
+    let text = |object: &str, member: &str| Some(entry.get(object)?.get(member)?.as_str()?.to_string());
     Some(Account {
-        uuid: entry["profile"]["id"].as_str()?.to_string(),
-        name: entry["profile"]["name"].as_str()?.to_string(),
+        uuid: text("profile", "id")?,
+        name: text("profile", "name")?,
         kind: AccountKind::Microsoft {
-            refresh_token: entry["msa"]["refresh_token"].as_str()?.to_string(),
-            access_token: entry["ygg"]["token"].as_str()?.to_string(),
-            expires_at: entry["ygg"]["exp"].as_i64()?,
+            refresh_token: text("msa", "refresh_token")?,
+            access_token: text("ygg", "token")?,
+            expires_at: entry.get("ygg")?.get("exp")?.as_i64()?,
         },
     })
+}
+
+/// The object `name` inside a login that `login` could read.
+fn part<'a>(entry: &'a mut Value, name: &str) -> Result<&'a mut Object> {
+    entry
+        .as_object_mut()
+        .and_then(|o| o.get_mut(name))
+        .and_then(Value::as_object_mut)
+        .with_context(|| format!("a Prism login has no \"{name}\" object"))
 }
 
 /// Hands freshly refreshed logins to Prism, unless it is open: it keeps its accounts in memory
@@ -91,7 +102,7 @@ static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub fn write_logins(path: &Path, accounts: &[Account]) -> Result<usize> {
     let _one_at_a_time = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let mut root = read(path)?;
-    let Some(list) = root["accounts"].as_array_mut() else {
+    let Some(list) = root.as_object_mut().and_then(|o| o.get_mut("accounts")).and_then(Value::as_array_mut) else {
         bail!("{} has no account list", path.display());
     };
     let mut written = 0;
@@ -108,15 +119,16 @@ pub fn write_logins(path: &Path, accounts: &[Account]) -> Result<usize> {
         if *expires_at <= theirs.expires_at() {
             continue;
         }
-        entry["msa"]["refresh_token"] = refresh_token.as_str().into();
-        entry["ygg"]["token"] = access_token.as_str().into();
-        entry["ygg"]["exp"] = (*expires_at).into();
+        part(entry, "msa")?.set("refresh_token", refresh_token.as_str().into());
+        let ygg = part(entry, "ygg")?;
+        ygg.set("token", access_token.as_str().into());
+        ygg.set("exp", (*expires_at).into());
         // Minecraft tokens last a day.
-        entry["ygg"]["iat"] = (*expires_at - 86_400).into();
+        ygg.set("iat", (*expires_at - 86_400).into());
         written += 1;
     }
     if written > 0 {
-        crate::util::write_atomic(path, &serde_json::to_vec_pretty(&root)?)?;
+        crate::util::write_atomic(path, json::pretty(&root).as_bytes())?;
     }
     Ok(written)
 }
@@ -125,14 +137,22 @@ pub fn write_logins(path: &Path, accounts: &[Account]) -> Result<usize> {
 mod tests {
     use super::*;
 
-    fn prism_entry(id: &str, refresh: &str, token: &str, exp: i64) -> Value {
-        serde_json::json!({
-            "type": "MSA",
-            "active": true,
-            "msa-client-id": "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb",
-            "msa": { "refresh_token": refresh, "token": "ms", "iat": 1, "exp": 2 },
-            "ygg": { "token": token, "iat": exp - 86_400, "exp": exp },
-            "profile": { "id": id, "name": id.to_uppercase(), "skin": { "url": "keep me" } }
+    fn prism_entry(id: &str, refresh: &str, token: &str, exp: i64) -> String {
+        format!(
+            r#"{{"type":"MSA","active":true,"msa-client-id":"c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb",
+                "msa":{{"refresh_token":"{refresh}","token":"ms","iat":1,"exp":2}},
+                "ygg":{{"token":"{token}","iat":{},"exp":{exp}}},
+                "profile":{{"id":"{id}","name":"{}","skin":{{"url":"keep me"}}}}}}"#,
+            exp - 86_400,
+            id.to_uppercase()
+        )
+    }
+
+    /// The value at a path of member names and list positions.
+    fn at<'a>(value: &'a Value, path: &[&str]) -> &'a Value {
+        path.iter().fold(value, |v, step| match step.parse::<usize>() {
+            Ok(i) => &v.as_array().unwrap()[i],
+            Err(_) => v.get(step).unwrap(),
         })
     }
 
@@ -141,15 +161,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tx-prism-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("accounts.json");
-        let file = serde_json::json!({
-            "formatVersion": 3,
-            "accounts": [
-                prism_entry("a", "ra", "ta", 1000),
-                prism_entry("b", "rb", "tb", 5000),
-                { "type": "Offline", "profile": { "id": "c", "name": "C" } }
-            ]
-        });
-        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        let file = format!(
+            r#"{{"formatVersion":3,"accounts":[{},{},{{"type":"Offline","profile":{{"id":"c","name":"C"}}}}]}}"#,
+            prism_entry("a", "ra", "ta", 1000),
+            prism_entry("b", "rb", "tb", 5000)
+        );
+        std::fs::write(&path, file).unwrap();
 
         let found = logins(&path).unwrap();
         assert_eq!(found.len(), 2);
@@ -170,11 +187,11 @@ mod tests {
         assert_eq!(write_logins(&path, &[newer_a, older_b]).unwrap(), 1);
 
         let after = read(&path).unwrap();
-        assert_eq!(after["accounts"][0]["msa"]["refresh_token"], "ra2");
-        assert_eq!(after["accounts"][0]["ygg"]["exp"], 2000);
-        assert_eq!(after["accounts"][0]["profile"]["skin"]["url"], "keep me");
-        assert_eq!(after["accounts"][1]["ygg"]["token"], "tb");
-        assert_eq!(after["accounts"][2]["type"], "Offline");
+        assert_eq!(at(&after, &["accounts", "0", "msa", "refresh_token"]).as_str(), Some("ra2"));
+        assert_eq!(at(&after, &["accounts", "0", "ygg", "exp"]).as_i64(), Some(2000));
+        assert_eq!(at(&after, &["accounts", "0", "profile", "skin", "url"]).as_str(), Some("keep me"));
+        assert_eq!(at(&after, &["accounts", "1", "ygg", "token"]).as_str(), Some("tb"));
+        assert_eq!(at(&after, &["accounts", "2", "type"]).as_str(), Some("Offline"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -9,6 +9,7 @@ mod hash;
 mod icon_art;
 mod instance;
 mod java;
+mod json;
 mod launch;
 mod modrinth;
 mod mods;

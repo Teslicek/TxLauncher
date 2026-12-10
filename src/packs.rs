@@ -6,6 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::json::Value;
 use crate::mods::{ICON_SIZE, Icon};
 use crate::nbt::{self, Tag};
 use crate::zipread::Zip;
@@ -155,11 +156,11 @@ fn read_pack_files(path: &Path, is_dir: bool) -> (Option<Vec<u8>>, Option<Vec<u8
 
 /// The "description" of pack.mcmeta: a string or a text component (object or list).
 pub fn pack_description(mcmeta: &[u8]) -> String {
-    fn text(v: &serde_json::Value, out: &mut String) {
+    fn text(v: &Value, out: &mut String) {
         match v {
-            serde_json::Value::String(s) => out.push_str(s),
-            serde_json::Value::Array(a) => a.iter().for_each(|x| text(x, out)),
-            serde_json::Value::Object(o) => {
+            Value::String(s) => out.push_str(s),
+            Value::Array(a) => a.iter().for_each(|x| text(x, out)),
+            Value::Object(o) => {
                 if let Some(t) = o.get("text").or(o.get("translate")) {
                     text(t, out);
                 }
@@ -167,14 +168,13 @@ pub fn pack_description(mcmeta: &[u8]) -> String {
                     text(extra, out);
                 }
             }
-            serde_json::Value::Number(n) => out.push_str(&n.to_string()),
-            _ => {}
+            Value::Int(_) | Value::Uint(_) | Value::Float(_) => out.push_str(&v.to_string()),
+            Value::Null | Value::Bool(_) => {}
         }
     }
     let text_in = String::from_utf8_lossy(mcmeta);
     // Some packs start with a byte order mark.
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(text_in.trim_start_matches('\u{feff}'))
-    else {
+    let Ok(v) = crate::json::parse(text_in.trim_start_matches('\u{feff}').as_bytes()) else {
         return String::new();
     };
     let mut out = String::new();

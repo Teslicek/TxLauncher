@@ -1,15 +1,15 @@
 //! Java detection, and downloads of the runtimes Mojang publishes for each game version.
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::json::{FromJson, Value};
 use crate::{net, paths};
 
 const RUNTIMES_URL: &str = "https://piston-meta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct JavaInstall {
     pub path: PathBuf,
     pub version: String,
@@ -247,49 +247,96 @@ pub fn scan() -> Vec<JavaInstall> {
 
 type RuntimeIndex = HashMap<String, HashMap<String, Vec<RuntimeEntry>>>;
 
-#[derive(Deserialize)]
 struct RuntimeEntry {
     manifest: ManifestRef,
     version: RuntimeVersion,
 }
 
-#[derive(Deserialize)]
+impl FromJson for RuntimeEntry {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            manifest: o.field("manifest")?,
+            version: o.field("version")?,
+        })
+    }
+}
+
 struct ManifestRef {
     url: String,
 }
 
-#[derive(Deserialize)]
+impl FromJson for ManifestRef {
+    fn from_json(value: &Value) -> Result<Self> {
+        Ok(Self { url: value.object()?.field("url")? })
+    }
+}
+
 struct RuntimeVersion {
     name: String,
 }
 
-#[derive(Deserialize)]
+impl FromJson for RuntimeVersion {
+    fn from_json(value: &Value) -> Result<Self> {
+        Ok(Self { name: value.object()?.field("name")? })
+    }
+}
+
 struct RuntimeManifest {
     files: BTreeMap<String, RuntimeFile>,
 }
 
-#[derive(Deserialize)]
+impl FromJson for RuntimeManifest {
+    fn from_json(value: &Value) -> Result<Self> {
+        Ok(Self { files: value.object()?.field("files")? })
+    }
+}
+
 struct RuntimeFile {
-    #[serde(rename = "type")]
+    /// "type" in the file: file, directory or link.
     kind: String,
-    #[serde(default)]
     executable: bool,
-    #[serde(default)]
     downloads: Option<RuntimeDownloads>,
-    #[serde(default)]
     target: Option<String>,
 }
 
-#[derive(Deserialize)]
+impl FromJson for RuntimeFile {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            kind: o.field("type")?,
+            executable: o.or_default("executable")?,
+            downloads: o.optional("downloads")?,
+            target: o.optional("target")?,
+        })
+    }
+}
+
 struct RuntimeDownloads {
     raw: RawDownload,
 }
 
-#[derive(Deserialize)]
+impl FromJson for RuntimeDownloads {
+    fn from_json(value: &Value) -> Result<Self> {
+        Ok(Self { raw: value.object()?.field("raw")? })
+    }
+}
+
 struct RawDownload {
     url: String,
     sha1: String,
     size: u64,
+}
+
+impl FromJson for RawDownload {
+    fn from_json(value: &Value) -> Result<Self> {
+        let o = value.object()?;
+        Ok(Self {
+            url: o.field("url")?,
+            sha1: o.field("sha1")?,
+            size: o.field("size")?,
+        })
+    }
 }
 
 fn platform_key() -> &'static str {
@@ -395,6 +442,34 @@ pub fn ensure_runtime(component: &str, progress: &net::Progress, verify: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mojang's runtime list and a runtime's file list, cut down.
+    #[test]
+    fn reads_runtime_lists() {
+        let index: RuntimeIndex = crate::json::from_str(
+            r#"{"gamecore":{},"windows-x64":{"java-runtime-delta":[{"availability":{"group":1,"progress":100},
+                "manifest":{"sha1":"ab","size":1,"url":"https://piston-meta.mojang.com/x/manifest.json"},
+                "version":{"name":"21.0.7","released":"2025-04-15T00:00:00+00:00"}}],"jre-legacy":[]}}"#,
+        )
+        .unwrap();
+        let entry = &index["windows-x64"]["java-runtime-delta"][0];
+        assert_eq!((entry.manifest.url.as_str(), entry.version.name.as_str()), ("https://piston-meta.mojang.com/x/manifest.json", "21.0.7"));
+        assert!(index["windows-x64"]["jre-legacy"].is_empty());
+        let manifest: RuntimeManifest = crate::json::from_str(
+            r#"{"files":{"bin":{"type":"directory"},
+                "bin/java.exe":{"type":"file","executable":true,"downloads":{"lzma":{"sha1":"l","size":1,"url":"u"},"raw":{"sha1":"cd","size":42,"url":"https://x/java.exe"}}},
+                "legal/LICENSE":{"type":"link","target":"../LICENSE"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(manifest.files.len(), 3);
+        let exe = &manifest.files["bin/java.exe"];
+        let raw = &exe.downloads.as_ref().unwrap().raw;
+        assert_eq!((exe.kind.as_str(), exe.executable, raw.url.as_str(), raw.sha1.as_str(), raw.size), ("file", true, "https://x/java.exe", "cd", 42));
+        let dir = &manifest.files["bin"];
+        assert!(dir.kind == "directory" && !dir.executable && dir.downloads.is_none() && dir.target.is_none());
+        assert_eq!(manifest.files["legal/LICENSE"].target.as_deref(), Some("../LICENSE"));
+        assert!(crate::json::from_str::<RuntimeManifest>(r#"{"files":{"a":{"executable":true}}}"#).is_err(), "a file without a type");
+    }
 
     #[test]
     fn majors() {
